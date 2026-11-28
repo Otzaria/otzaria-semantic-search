@@ -697,12 +697,33 @@ impl SegmentSet {
         )
     }
 
+    /// Score the given physical slots against each query, in the supplied order, without
+    /// occurrence penalties. Deleted slots, stale keys and positions outside the set yield
+    /// `None`. Every live copy scores independently. Work is limited to the supplied slots.
+    pub fn score_selected_slots_many(
+        &self,
+        queries: &[&[f32]],
+        slots: &[SlotRef],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<Option<f32>>>, VectorStoreError> {
+        let views = self.scan_views();
+        let set = ScanSet {
+            segments: &views,
+            reverse_links: &self.reverse,
+        };
+        scan::score_selected_slots_many(&set, self.codec(), queries, slots, cancel)
+    }
+
     pub fn info(&self) -> &SetInfo {
         &self.info
     }
 
     pub fn generation(&self) -> u64 {
         self.document.generation
+    }
+
+    pub(crate) fn opened_generation(&self) -> OpenedGeneration {
+        OpenedGeneration(self.pointer.clone())
     }
 
     pub fn identity(&self) -> &IndexVersion {
@@ -958,7 +979,7 @@ pub fn scrub(dir: &Path, cancel: &CancellationToken) -> Result<ScrubReport, Sema
 /// What [`retire_previous`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetireReport {
-    /// The generation `CURRENT` names, which opened and stays live.
+    /// The generation `CURRENT` names.
     pub generation: u64,
     /// Whether `PREVIOUS` was removed. `false` when there was none: nothing changed.
     pub retired: bool,
@@ -974,8 +995,8 @@ pub struct RetireReport {
 ///
 /// For a host that has opened the set without falling back
 /// ([`SetInfo::recovered_from_previous`] `false`). Under the set's lock: `CURRENT`'s
-/// generation is opened as [`SegmentSet::open`] opens it, without falling back; `PREVIOUS`
-/// is removed and, on Unix, the removal flushed; then garbage is collected. A crash at any point
+/// generation is opened without falling back and all its block checksums are verified before
+/// removing `PREVIOUS`. On Unix, the removal is flushed; then garbage is collected. A crash at any point
 /// leaves `CURRENT` as it was, so the set opens: before the removal is durable `PREVIOUS`
 /// may still be there, and after it whatever was not yet collected goes at the next open or
 /// flip. `PREVIOUS` that does not read is no fallback and is removed alike. Without
@@ -995,6 +1016,29 @@ pub struct RetireReport {
 /// [`ArtifactError::Io`] when `PREVIOUS` cannot be removed, or its removal flushed; nothing
 /// is collected then, and `CURRENT` is as it was.
 pub fn retire_previous(dir: &Path) -> Result<RetireReport, SemanticSearchError> {
+    retire_previous_impl(dir, None, &CancellationToken::default())
+}
+
+/// Identifies an opened generation even when an installation reuses generation numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedGeneration(Pointer);
+
+/// Retire the fallback only if `CURRENT` still names the generation opened by the caller.
+/// A different generation or a cancelled verification leaves `PREVIOUS` intact.
+pub fn retire_previous_for_open_generation(
+    dir: &Path,
+    opened_generation: &OpenedGeneration,
+    cancel: &CancellationToken,
+) -> Result<RetireReport, SemanticSearchError> {
+    retire_previous_impl(dir, Some(opened_generation), cancel)
+}
+
+fn retire_previous_impl(
+    dir: &Path,
+    opened_generation: Option<&OpenedGeneration>,
+    cancel: &CancellationToken,
+) -> Result<RetireReport, SemanticSearchError> {
+    cancel.checkpoint()?;
     if !dir.is_dir() {
         // The lock would create the directory.
         return Err(nothing_installed(dir));
@@ -1017,26 +1061,33 @@ pub fn retire_previous(dir: &Path) -> Result<RetireReport, SemanticSearchError> 
         }
         (Err(reason), _) => return Err(corrupted(format!("{}: {reason}", dir.display())).into()),
     };
-    drop(SegmentSet::open_generation(dir, &current)?);
     let report = |retired, retired_generation, bytes_freed| RetireReport {
         generation: current.generation,
         retired,
         retired_generation,
         bytes_freed,
     };
+    if opened_generation.is_some_and(|opened| opened.0 != current || matches!(&previous, Ok(None)))
+    {
+        return Ok(report(false, None, 0));
+    }
+    let live = SegmentSet::open_generation(dir, &current)?;
     let retired_generation = match previous {
         Ok(None) => return Ok(report(false, None, 0)),
         Ok(pointer) => pointer.map(|pointer| pointer.generation),
         Err(_) => None,
     };
-    let before = set_bytes(dir);
+    for segment in live.segments() {
+        segment.verify_blocks(cancel, |_| {})?;
+    }
+    drop(live);
+    cancel.checkpoint()?;
     files::remove_previous(dir).map_err(io_error(format!(
         "removing {}",
         dir.join(PREVIOUS).display()
     )))?;
     install::reached(install::Step::PreviousRetired)?;
-    collect_garbage(dir);
-    let freed = before.saturating_sub(set_bytes(dir));
+    let freed = collect_garbage_with_sizes(dir, garbage_bytes);
     log::info!(
         "Retired the previous generation of {} ({retired_generation:?}): {freed} byte(s) freed",
         dir.display()
@@ -1044,26 +1095,22 @@ pub fn retire_previous(dir: &Path) -> Result<RetireReport, SemanticSearchError> 
     Ok(report(true, retired_generation, freed))
 }
 
-/// The bytes of the set's segments and generations: what a collection can free.
-fn set_bytes(dir: &Path) -> u64 {
-    let files = |path: PathBuf| {
-        fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| entry.metadata().ok())
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| metadata.len())
-            .sum::<u64>()
+/// Only collection candidates are measured; live files need no metadata lookup.
+fn garbage_bytes(path: &Path) -> u64 {
+    let Ok(metadata) = fs::metadata(path) else {
+        return 0;
     };
-    let generations: u64 = fs::read_dir(dir)
+    if metadata.is_file() {
+        return metadata.len();
+    }
+    fs::read_dir(path)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("gen-"))
-        .map(|entry| files(entry.path()))
-        .sum();
-    generations + files(dir.join(SEGMENTS_DIR))
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .sum()
 }
 
 /// A directory holding a v1 artifact is a store this build does not read, and says so by
@@ -1127,16 +1174,16 @@ pub(crate) fn recover(dir: &Path) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-/// Remove generations neither pointer names and segments only they used — after a flip, at
-/// an open that takes the lock, and after [`retire_previous`]. Best effort: a
-/// file that cannot be removed — mapped by a reader on FAT/exFAT, say — is left for the next
-/// call, and a pointer that cannot be read stops the collection altogether, since what it
-/// names cannot be known. So does `PREVIOUS` without `CURRENT`, which no flip leaves: what
-/// `CURRENT` named, if it named anything, cannot be known either.
+/// Remove files neither readable pointer keeps; unreadable pointers stop collection.
+/// Best effort: files held by readers remain for a later collection.
 pub(crate) fn collect_garbage(dir: &Path) {
+    collect_garbage_with_sizes(dir, |_| 0);
+}
+
+fn collect_garbage_with_sizes(dir: &Path, bytes: impl Fn(&Path) -> u64) -> u64 {
     let pointers = [read_pointer(dir, CURRENT), read_pointer(dir, PREVIOUS)];
     if matches!(pointers, [Ok(None), Ok(Some(_))]) {
-        return;
+        return 0;
     }
     let mut live_generations = BTreeSet::new();
     let mut live_segments = BTreeSet::new();
@@ -1149,33 +1196,44 @@ pub(crate) fn collect_garbage(dir: &Path) {
                 }
                 // A generation that does not read names nothing that can be kept or
                 // removed with certainty.
-                Err(_) => return,
+                Err(_) => return 0,
             },
             Ok(None) => {}
-            Err(_) => return,
+            Err(_) => return 0,
         }
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return 0;
     };
+    let mut freed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with("gen-") && !live_generations.contains(&name) {
-            if let Err(error) = fs::remove_dir_all(entry.path()) {
-                log::debug!("Garbage {} stays for now: {error}", entry.path().display());
+            let path = entry.path();
+            let before = bytes(&path);
+            match fs::remove_dir_all(&path) {
+                Ok(()) => freed += before,
+                Err(error) => {
+                    freed += before.saturating_sub(bytes(&path));
+                    log::debug!("Garbage {} stays for now: {error}", path.display());
+                }
             }
         }
     }
     let Ok(entries) = fs::read_dir(dir.join(SEGMENTS_DIR)) else {
-        return;
+        return freed;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let id = name.split('.').next().unwrap_or_default();
         if !live_segments.contains(id) {
-            if let Err(error) = fs::remove_file(entry.path()) {
-                log::debug!("Garbage {} stays for now: {error}", entry.path().display());
+            let path = entry.path();
+            let size = bytes(&path);
+            match fs::remove_file(&path) {
+                Ok(()) => freed += size,
+                Err(error) => log::debug!("Garbage {} stays for now: {error}", path.display()),
             }
         }
     }
+    freed
 }
