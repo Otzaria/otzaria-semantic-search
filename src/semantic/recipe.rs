@@ -102,6 +102,8 @@ pub enum EmbeddingTextRecipe {
     /// Prepared main text plus separately anchored note windows; Meivin role prefixes.
     /// Raw HTML/note preparation belongs to the versioned corpus/index text layer.
     RolePrefixedMainAndNotes,
+    /// BEREL query-only prefix and complete line windows.
+    BerelLineOrNeighbourContext,
 }
 
 /// What [`EmbeddingTextRecipe::RolePrefixedLineOrNeighbourContext`] puts before every
@@ -126,9 +128,9 @@ impl EmbeddingTextRecipe {
     /// would give that space a `▁` token of its own before `[SEP]`.
     pub fn passage_text(self, text: &str) -> Cow<'_, str> {
         match self {
-            Self::LineOrNeighbourContext | Self::PardesLineOrNeighbourContext => {
-                Cow::Borrowed(text)
-            }
+            Self::LineOrNeighbourContext
+            | Self::PardesLineOrNeighbourContext
+            | Self::BerelLineOrNeighbourContext => Cow::Borrowed(text),
             Self::RolePrefixedLineOrNeighbourContext | Self::RolePrefixedMainAndNotes => {
                 Cow::Owned(format!("{PASSAGE_PREFIX}{}", text.trim()))
             }
@@ -147,7 +149,9 @@ impl EmbeddingTextRecipe {
     pub fn query_text(self, normalized_query: &str) -> Cow<'_, str> {
         match self {
             Self::LineOrNeighbourContext => Cow::Borrowed(normalized_query),
-            Self::PardesLineOrNeighbourContext => Cow::Owned(format!("query: {normalized_query}")),
+            Self::PardesLineOrNeighbourContext | Self::BerelLineOrNeighbourContext => {
+                Cow::Owned(format!("query: {normalized_query}"))
+            }
             Self::RolePrefixedLineOrNeighbourContext | Self::RolePrefixedMainAndNotes => {
                 Cow::Owned(format!("{QUERY_PREFIX}{}", normalized_query.trim()))
             }
@@ -199,6 +203,8 @@ pub enum TextNormalizationRecipe {
     AsSuppliedByCorpus,
     /// Exact pardes-clean-1, before role prefixes on both sides.
     PardesClean1,
+    /// BEREL HTML5/NFKC/Hebrew mark and quote normalization.
+    BerelClean1,
 }
 
 impl TextNormalizationRecipe {
@@ -210,6 +216,7 @@ impl TextNormalizationRecipe {
         match self {
             Self::AsSuppliedByCorpus => std::borrow::Cow::Borrowed(text),
             Self::PardesClean1 => std::borrow::Cow::Owned(super::pardes_clean::clean(text)),
+            Self::BerelClean1 => std::borrow::Cow::Owned(super::berel_clean::clean(text)),
         }
     }
 }
@@ -268,10 +275,12 @@ recipe_versions!(EmbeddingTextRecipe, "embedding_text_version", {
     RolePrefixedLineOrNeighbourContext => 2,
     PardesLineOrNeighbourContext => 3,
     RolePrefixedMainAndNotes => 4,
+    BerelLineOrNeighbourContext => 5,
 });
 recipe_versions!(TextNormalizationRecipe, "normalization_version", {
     AsSuppliedByCorpus => 1,
     PardesClean1 => 2,
+    BerelClean1 => 3,
 });
 
 /// The three versions resolved together, once, before any of them is acted on.
@@ -364,15 +373,15 @@ mod tests {
             ),
             (
                 "embedding_text_version",
-                EmbeddingTextRecipe::from_version(5).unwrap_err(),
-                5,
-                "1, 2, 3, 4",
+                EmbeddingTextRecipe::from_version(6).unwrap_err(),
+                6,
+                "1, 2, 3, 4, 5",
             ),
             (
                 "normalization_version",
-                TextNormalizationRecipe::from_version(3).unwrap_err(),
-                3,
-                "1, 2",
+                TextNormalizationRecipe::from_version(4).unwrap_err(),
+                4,
+                "1, 2, 3",
             ),
         ] {
             match error {

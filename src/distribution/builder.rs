@@ -1339,9 +1339,9 @@ mod tests {
         // `embedding_text_version` lives in both the configuration and the identity, so
         // moving it alone means moving both — the disagreement between them is its own
         // rejection, tested separately in `recipe`.
-        // Version 4 splits main text and notes; version 5 is unsupported.
+        // Version 4 splits main text and notes; version 6 is unsupported.
         let text_chunking = ChunkerConfig {
-            embedding_text_version: 5,
+            embedding_text_version: 6,
             ..ChunkerConfig::default()
         };
         let cases: [(&str, ChunkerConfig, ModelIdentity, u32, &str); 3] = [
@@ -1349,31 +1349,31 @@ mod tests {
                 "embedding_text_version",
                 text_chunking.clone(),
                 ModelIdentity {
-                    embedding_text_version: 5,
+                    embedding_text_version: 6,
                     chunking_identity: text_chunking.identity(),
                     ..truthful.clone()
                 },
-                5,
-                "1, 2, 3, 4",
+                6,
+                "1, 2, 3, 4, 5",
             ),
             (
                 // Carried in both places, like the text version above, so both move.
                 "normalization_version",
                 ChunkerConfig {
-                    normalization_version: 3,
+                    normalization_version: 4,
                     ..ChunkerConfig::default()
                 },
                 ModelIdentity {
-                    normalization_version: 3,
+                    normalization_version: 4,
                     chunking_identity: ChunkerConfig {
-                        normalization_version: 3,
+                        normalization_version: 4,
                         ..ChunkerConfig::default()
                     }
                     .identity(),
                     ..truthful.clone()
                 },
-                3,
-                "1, 2",
+                4,
+                "1, 2, 3",
             ),
             (
                 // Only the configuration carries this one — the artifact carries the hash

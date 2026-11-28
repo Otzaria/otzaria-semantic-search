@@ -554,7 +554,8 @@ impl Chunker {
             EmbeddingTextRecipe::LineOrNeighbourContext
             | EmbeddingTextRecipe::RolePrefixedLineOrNeighbourContext
             | EmbeddingTextRecipe::PardesLineOrNeighbourContext
-            | EmbeddingTextRecipe::RolePrefixedMainAndNotes => {
+            | EmbeddingTextRecipe::RolePrefixedMainAndNotes
+            | EmbeddingTextRecipe::BerelLineOrNeighbourContext => {
                 if char_count < self.config.min_meaningful_chars {
                     Cow::Owned(self.build_context_text(lines, index))
                 } else {

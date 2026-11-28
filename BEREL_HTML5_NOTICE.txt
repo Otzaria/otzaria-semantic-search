@@ -1,0 +1,1 @@
+HTML5 named character references, numeric corrections and synthetic cleaner fixtures were generated from CPython 3.14 html.entities/html tables. Source: https://github.com/python/cpython/tree/v3.14.0/Lib/html . Copyright Python Software Foundation. License: BEREL_HTML5_LICENSE.txt. These independent inference tables are not model weights or training data.
