@@ -3967,6 +3967,69 @@ fn retiring_without_previous_changes_nothing() {
 }
 
 #[test]
+fn garbage_accounting_skips_live_files_and_failed_deletions() {
+    let work = TempDir::new("set_gc_accounting");
+    let dir = two_bases(&work);
+    let previous = files::read_pointer(&dir, PREVIOUS).unwrap().unwrap();
+    let old = files::read_generation(&dir, &previous).unwrap();
+    let old_generation = dir.join(files::generation_dir(previous.generation));
+    let old_files = std::fs::read_dir(&old_generation)
+        .unwrap()
+        .chain(std::fs::read_dir(dir.join(SEGMENTS_DIR)).unwrap())
+        .flatten()
+        .filter(|entry| {
+            entry.path().parent() == Some(old_generation.as_path())
+                || entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&old.segments[0].id)
+        });
+    let expected: u64 = old_files
+        .map(|entry| std::fs::read(entry.path()).unwrap().len() as u64)
+        .sum();
+    let blocked = dir.join(SEGMENTS_DIR).join("blocked.oxv");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("keep"), b"not a removable segment file").unwrap();
+    let _lock = SetLock::take(&dir).unwrap();
+    files::remove_previous(&dir).unwrap();
+    let measured = std::cell::RefCell::new(Vec::new());
+    let freed = collect_garbage_with_sizes(&dir, |path| {
+        measured.borrow_mut().push(path.to_path_buf());
+        garbage_bytes(path)
+    });
+    assert_eq!(freed, expected);
+    assert!(blocked.join("keep").exists());
+    assert!(measured.into_inner().iter().all(|path| {
+        path == &old_generation
+            || path == &blocked
+            || path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&old.segments[0].id)
+    }));
+}
+
+#[test]
+fn opened_retirement_without_a_fallback_does_not_reopen_the_generation() {
+    let work = TempDir::new("set_retire_no_reopen");
+    let dir = work.join("vectors");
+    install(&dir, &release(&work, &v29(), None)).unwrap();
+    let set = SegmentSet::open(&dir).unwrap();
+    let opened = set.opened_generation();
+    let segment = set.segments()[0].path().to_path_buf();
+    drop(set);
+    std::fs::remove_file(segment).unwrap();
+    let report =
+        retire_previous_for_open_generation(&dir, &opened, &CancellationToken::new()).unwrap();
+    assert_eq!(
+        (report.generation, report.retired, report.bytes_freed),
+        (1, false, 0)
+    );
+    assert!(retire_previous(&dir).is_err());
+}
+
+#[test]
 fn retiring_from_an_older_session_keeps_the_fallback() {
     let work = TempDir::new("set_retire_stale_session");
     let dir = two_bases(&work);

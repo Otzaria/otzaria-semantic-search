@@ -1081,15 +1081,13 @@ fn retire_previous_impl(
         segment.verify_blocks(cancel, |_| {})?;
     }
     drop(live);
-    let before = set_bytes(dir);
     cancel.checkpoint()?;
     files::remove_previous(dir).map_err(io_error(format!(
         "removing {}",
         dir.join(PREVIOUS).display()
     )))?;
     install::reached(install::Step::PreviousRetired)?;
-    collect_garbage(dir);
-    let freed = before.saturating_sub(set_bytes(dir));
+    let freed = collect_garbage_with_sizes(dir, garbage_bytes);
     log::info!(
         "Retired the previous generation of {} ({retired_generation:?}): {freed} byte(s) freed",
         dir.display()
@@ -1097,26 +1095,22 @@ fn retire_previous_impl(
     Ok(report(true, retired_generation, freed))
 }
 
-/// The bytes of the set's segments and generations: what a collection can free.
-fn set_bytes(dir: &Path) -> u64 {
-    let files = |path: PathBuf| {
-        fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| entry.metadata().ok())
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| metadata.len())
-            .sum::<u64>()
+/// Only collection candidates are measured; live files need no metadata lookup.
+fn garbage_bytes(path: &Path) -> u64 {
+    let Ok(metadata) = fs::metadata(path) else {
+        return 0;
     };
-    let generations: u64 = fs::read_dir(dir)
+    if metadata.is_file() {
+        return metadata.len();
+    }
+    fs::read_dir(path)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("gen-"))
-        .map(|entry| files(entry.path()))
-        .sum();
-    generations + files(dir.join(SEGMENTS_DIR))
+        .filter_map(|entry| entry.metadata().ok())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .sum()
 }
 
 /// A directory holding a v1 artifact is a store this build does not read, and says so by
@@ -1180,16 +1174,16 @@ pub(crate) fn recover(dir: &Path) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-/// Remove generations neither pointer names and segments only they used — after a flip, at
-/// an open that takes the lock, and after [`retire_previous`]. Best effort: a
-/// file that cannot be removed — mapped by a reader on FAT/exFAT, say — is left for the next
-/// call, and a pointer that cannot be read stops the collection altogether, since what it
-/// names cannot be known. So does `PREVIOUS` without `CURRENT`, which no flip leaves: what
-/// `CURRENT` named, if it named anything, cannot be known either.
+/// Remove files neither readable pointer keeps; unreadable pointers stop collection.
+/// Best effort: files held by readers remain for a later collection.
 pub(crate) fn collect_garbage(dir: &Path) {
+    collect_garbage_with_sizes(dir, |_| 0);
+}
+
+fn collect_garbage_with_sizes(dir: &Path, bytes: impl Fn(&Path) -> u64) -> u64 {
     let pointers = [read_pointer(dir, CURRENT), read_pointer(dir, PREVIOUS)];
     if matches!(pointers, [Ok(None), Ok(Some(_))]) {
-        return;
+        return 0;
     }
     let mut live_generations = BTreeSet::new();
     let mut live_segments = BTreeSet::new();
@@ -1202,33 +1196,44 @@ pub(crate) fn collect_garbage(dir: &Path) {
                 }
                 // A generation that does not read names nothing that can be kept or
                 // removed with certainty.
-                Err(_) => return,
+                Err(_) => return 0,
             },
             Ok(None) => {}
-            Err(_) => return,
+            Err(_) => return 0,
         }
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return 0;
     };
+    let mut freed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with("gen-") && !live_generations.contains(&name) {
-            if let Err(error) = fs::remove_dir_all(entry.path()) {
-                log::debug!("Garbage {} stays for now: {error}", entry.path().display());
+            let path = entry.path();
+            let before = bytes(&path);
+            match fs::remove_dir_all(&path) {
+                Ok(()) => freed += before,
+                Err(error) => {
+                    freed += before.saturating_sub(bytes(&path));
+                    log::debug!("Garbage {} stays for now: {error}", path.display());
+                }
             }
         }
     }
     let Ok(entries) = fs::read_dir(dir.join(SEGMENTS_DIR)) else {
-        return;
+        return freed;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let id = name.split('.').next().unwrap_or_default();
         if !live_segments.contains(id) {
-            if let Err(error) = fs::remove_file(entry.path()) {
-                log::debug!("Garbage {} stays for now: {error}", entry.path().display());
+            let path = entry.path();
+            let size = bytes(&path);
+            match fs::remove_file(&path) {
+                Ok(()) => freed += size,
+                Err(error) => log::debug!("Garbage {} stays for now: {error}", path.display()),
             }
         }
     }
+    freed
 }
