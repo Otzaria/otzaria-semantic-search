@@ -45,6 +45,7 @@ pub mod oxv;
 // The target half is the desktop set a loadable ONNX Runtime exists for, and mirrors
 // the dependency declarations in `Cargo.toml`; `tests/onnx_backend.rs` fails if the
 // spellings drift apart.
+mod berel_clean;
 #[cfg(all(
     feature = "onnx-backend",
     any(
