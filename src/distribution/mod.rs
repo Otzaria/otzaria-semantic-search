@@ -31,6 +31,7 @@ pub mod package;
 pub mod plan;
 pub mod shard;
 pub mod token_audit;
+pub mod vector_encoding;
 pub mod warehouse;
 
 #[cfg(test)]

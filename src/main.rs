@@ -182,6 +182,9 @@ Options for 'assemble':
   --alias-threshold <c>      For rot192-i8i4: a short line shares a neighbour's vector
                              when their cosine is at least c, e.g. 0.99 (default: none;
                              0 is none). A delta keeps its chain's
+  --vector-encoding <name>   Optional build strategy for i8-sym-vec: i8-norm-v1 or
+                             i8-angular-norm-v1. Recorded in release.json and replayed
+                             by G8; the existing i8 wire format and decoder stay unchanged
   --keep-epoch               A base in the previous release's codec epoch
   --created-at <time>        The manifest's createdAt (default: now); the same inputs and
                              time give the same bytes
@@ -1038,6 +1041,12 @@ fn run_assemble(args: &[String]) {
             created_at: parse_arg(args, "--created-at")
                 .unwrap_or_else(|| utc_timestamp(SystemTime::now())),
             built_by,
+            vector_encoding: parse_arg(args, "--vector-encoding").map(|value| {
+                otzaria_semantic_search::distribution::vector_encoding::VectorEncoding::parse(
+                    &value,
+                )
+                .unwrap_or_else(|error| exit_with("--vector-encoding", error))
+            }),
             alias_threshold: parse_arg(args, "--alias-threshold").map(|value| {
                 value
                     .parse::<f32>()

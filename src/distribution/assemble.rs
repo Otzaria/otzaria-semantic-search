@@ -33,6 +33,7 @@ use crate::distribution::ledger::{
 };
 use crate::distribution::package::{IndexPackage, PackageKind};
 use crate::distribution::plan::{EmbedManifest, Plan, PlanRecords, EMBED_MANIFEST_FILE};
+use crate::distribution::vector_encoding::VectorEncoding;
 use crate::distribution::warehouse::Warehouse;
 use crate::errors::PackError;
 use crate::semantic::chunk_key::ChunkKey;
@@ -80,6 +81,8 @@ pub struct AssembleRequest<'a> {
     pub created_at: String,
     /// Which build made it, for people: the manifest's `builtBy`.
     pub built_by: Option<serde_json::Value>,
+    /// Optional, versioned build-side strategy; decoded by the ordinary i8 codec.
+    pub vector_encoding: Option<VectorEncoding>,
     /// The cosine a short line needs to share a neighbour's vector ([`alias`](super::alias)),
     /// format 3 only; `None` or 0 for none. A delta takes its ledger's, and refuses another.
     pub alias_threshold: Option<f32>,
@@ -402,6 +405,13 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
         }
         (None, EpochChoice::Previous) => unreachable!("kept above"),
     };
+    if request.vector_encoding.is_some()
+        && codec.id() != crate::semantic::oxv::codec::CODEC_I8_SYM_VEC
+    {
+        return Err(malformed(
+            "vector encoding strategies require i8-sym-vec".to_string(),
+        ));
+    }
     let identity = release_identity(&plan.manifest.identity, &codec);
     identity.validate_complete()?;
     builder
@@ -412,7 +422,15 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
     let path = out.join(SEGMENT_FILE);
     let written = builder
         .write(&path)
-        .and_then(|sink| write_vectors(sink, warehouse, &slot_records))
+        .and_then(|sink| {
+            write_vectors(
+                sink,
+                warehouse,
+                &slot_records,
+                &codec,
+                request.vector_encoding,
+            )
+        })
         .map_err(io_error(format!("writing {}", path.display())))?;
 
     let mut manifest = ReleaseManifest::for_segment(
@@ -431,6 +449,9 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
         "keyVersion": identity.text.key_version,
     }));
     manifest.built_by = request.built_by.clone();
+    manifest.vector_encoding = request
+        .vector_encoding
+        .map(|encoding| serde_json::to_value(encoding).expect("encoding is serializable"));
     IndexPackage::write(out, &manifest.package())?;
     Segment::open(&path)?;
     let json = manifest.to_json();
@@ -613,9 +634,12 @@ fn write_vectors(
     mut sink: VectorSink,
     warehouse: &Warehouse,
     records: &[u64],
+    codec: &Codec,
+    encoding: Option<VectorEncoding>,
 ) -> std::io::Result<WrittenSegment> {
     let dim = warehouse.dim();
     let mut window = vec![0f32; WINDOW * dim];
+    let mut codes = vec![0u8; codec.bytes_per_vector()];
     let mut order: Vec<(u64, usize)> = Vec::with_capacity(WINDOW);
     for chunk in records.chunks(WINDOW) {
         order.clear();
@@ -625,7 +649,12 @@ fn write_vectors(
             warehouse.vector(*record, &mut window[at * dim..][..dim]);
         }
         for vector in window[..chunk.len() * dim].chunks_exact(dim) {
-            sink.push_f32(vector)?;
+            if let Some(encoding) = encoding {
+                let scale = encoding.encode(vector, &mut codes);
+                sink.push_encoded(&codes, Some(scale))?;
+            } else {
+                sink.push_f32(vector)?;
+            }
         }
     }
     sink.finish()

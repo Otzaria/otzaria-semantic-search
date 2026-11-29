@@ -144,11 +144,21 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
     let alias_threshold = Ledger::open(dir, Some(manifest.to_library_version))
         .ok()
         .and_then(|ledger| ledger.manifest.alias_threshold);
+    let encoding: Option<crate::distribution::vector_encoding::VectorEncoding> = manifest
+        .vector_encoding
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| malformed(format!("invalid vector encoding: {error}")))?;
+    if encoding.is_some() && segment.codec().id() != crate::semantic::oxv::codec::CODEC_I8_SYM_VEC {
+        return Err(malformed("vector encoding strategies require i8-sym-vec"));
+    }
     let content = content_pass(
         &segment,
         request.warehouse,
         request.samples,
         alias_threshold,
+        encoding,
     );
     let gates = vec![
         g1(&manifest, &segment, &content),
@@ -187,6 +197,7 @@ fn content_pass(
     warehouse: &Warehouse,
     samples: usize,
     alias_threshold: Option<f32>,
+    encoding: Option<crate::distribution::vector_encoding::VectorEncoding>,
 ) -> Content {
     let codec = segment.codec();
     let dim = codec.dim();
@@ -219,7 +230,13 @@ fn content_pass(
             continue;
         };
         warehouse.vector(record, &mut original);
-        let again = codec.encode(&original, &mut encoded);
+        let again = match encoding {
+            Some(encoding) => crate::semantic::oxv::codec::Encoded {
+                clipped: 0,
+                scale: Some(encoding.encode(&original, &mut encoded)),
+            },
+            None => codec.encode(&original, &mut encoded),
+        };
         content.clipped += again.clipped as u64;
         if encoded != segment.vector(slot)
             || again.scale.map(f32::to_bits) != scale.map(f32::to_bits)
@@ -513,6 +530,12 @@ fn g8(request: &VerifyRequest<'_>, manifest: &ReleaseManifest) -> Result<Gate, P
         out_dir: scratch.clone(),
         created_at: manifest.created_at.clone(),
         built_by: manifest.built_by.clone(),
+        vector_encoding: manifest
+            .vector_encoding
+            .clone()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| malformed(format!("invalid vector encoding: {error}")))?,
         // A base decided at its own ledger's threshold; a delta takes its chain's.
         alias_threshold: match manifest.kind {
             PackageKind::Delta => None,
@@ -829,6 +852,66 @@ impl<'a> ExactReference<'a> {
         all.truncate(top_k);
         all.into_iter()
             .map(|Scored(score, key)| (key, score))
+            .collect()
+    }
+
+    /// The identical exact ranking for several queries, reading each warehouse vector
+    /// once. Dot accumulation and score/key tie breaking are the scalar oracle's.
+    pub fn top_k_many(
+        &self,
+        queries: &[&[f32]],
+        top_k: usize,
+        threads: usize,
+    ) -> Vec<Vec<(ChunkKey, f32)>> {
+        if queries.is_empty() || top_k == 0 {
+            return vec![Vec::new(); queries.len()];
+        }
+        let dim = self.warehouse.dim();
+        let chunk = self.entries.len().div_ceil(threads.max(1)).max(1);
+        let best = |entries: &[(u64, ChunkKey)]| {
+            let mut heaps: Vec<BinaryHeap<Reverse<Scored>>> = (0..queries.len())
+                .map(|_| BinaryHeap::with_capacity(top_k + 1))
+                .collect();
+            let mut vector = vec![0f32; dim];
+            for (record, key) in entries {
+                self.warehouse.vector(*record, &mut vector);
+                for (query, heap) in queries.iter().zip(heaps.iter_mut()) {
+                    let candidate = Scored(dot(&vector, query), *key);
+                    if heap.len() < top_k {
+                        heap.push(Reverse(candidate));
+                    } else if heap.peek().is_some_and(|Reverse(worst)| candidate > *worst) {
+                        *heap.peek_mut().unwrap() = Reverse(candidate);
+                    }
+                }
+            }
+            heaps
+                .into_iter()
+                .map(|heap| heap.into_iter().map(|Reverse(s)| s).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let pieces = std::thread::scope(|scope| {
+            let workers: Vec<_> = self
+                .entries
+                .chunks(chunk)
+                .map(|entries| scope.spawn(move || best(entries)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("an exact batch scan thread"))
+                .collect::<Vec<_>>()
+        });
+        (0..queries.len())
+            .map(|q| {
+                let mut all: Vec<Scored> = pieces
+                    .iter()
+                    .flat_map(|piece| piece[q].iter().copied())
+                    .collect();
+                all.sort_unstable_by(|a, b| b.cmp(a));
+                all.truncate(top_k);
+                all.into_iter()
+                    .map(|Scored(score, key)| (key, score))
+                    .collect()
+            })
             .collect()
     }
 }

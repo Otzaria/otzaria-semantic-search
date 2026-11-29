@@ -154,6 +154,7 @@ impl Machine {
             out_dir: self.dir.join(out),
             created_at: CREATED.to_string(),
             built_by: Some(serde_json::json!({ "runId": "test" })),
+            vector_encoding: None,
             alias_threshold: None,
         })
         .unwrap()
@@ -919,6 +920,7 @@ fn a_delta_is_refused_off_its_chain() {
         out_dir: machine.dir.join("refused"),
         created_at: CREATED.to_string(),
         built_by: None,
+        vector_encoding: None,
         alias_threshold: None,
     };
     // No ledger; a ledger the plan was not split against; a compacted segment.
@@ -1015,6 +1017,18 @@ fn the_exact_reference_finds_a_vector_itself() {
     let mut query = vec![0f32; warehouse.dim()];
     warehouse.vector(warehouse.find(&sha).unwrap(), &mut query);
     let top = exact.top_k(&query, 3, 2);
+    for threads in [0, 1, 2, 16] {
+        for k in [0, 1, 3, 50] {
+            let reverse: Vec<f32> = query.iter().map(|x| -*x).collect();
+            let zero = vec![0.0; query.len()];
+            let qs = [query.as_slice(), reverse.as_slice(), zero.as_slice()];
+            let batch = exact.top_k_many(&qs, k, threads);
+            for (q, result) in qs.iter().zip(batch) {
+                assert_eq!(result, exact.top_k(q, k, threads));
+            }
+        }
+    }
+    assert!(exact.top_k_many(&[], 3, 2).is_empty());
     assert_eq!(top.len(), 3);
     assert_eq!(top[0].0 .0[..], sha[..16]);
     assert!((top[0].1 - 1.0).abs() < 1e-5 && top[1].1 <= top[0].1);
@@ -1046,6 +1060,7 @@ fn a_corrupt_warehouse_fails_assembly_the_gates_and_the_exact_reference() {
         out_dir: machine.dir.join("again"),
         created_at: CREATED.to_string(),
         built_by: None,
+        vector_encoding: None,
         alias_threshold: None,
     })
     .err()
@@ -1132,6 +1147,7 @@ fn warehouse_metadata_is_checked_against_independent_plan_and_set_identities() {
             out_dir: machine.dir.join("refused"),
             created_at: CREATED.to_string(),
             built_by: None,
+            vector_encoding: None,
             alias_threshold: None,
         })
         .err()
@@ -1181,6 +1197,7 @@ fn assembly_checks_the_embed_manifest_digest_before_using_its_package() {
         out_dir: machine.dir.join("refused"),
         created_at: CREATED.to_string(),
         built_by: None,
+        vector_encoding: None,
         alias_threshold: None,
     })
     .err()
@@ -1811,6 +1828,7 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
             out_dir: machine.dir.join(out),
             created_at: CREATED.to_string(),
             built_by: None,
+            vector_encoding: None,
             alias_threshold: threshold,
         })
     };
@@ -2096,6 +2114,7 @@ fn a_device_on_the_delta_chain_answers_as_each_base_does() {
                 out_dir: machine.dir.join(out),
                 created_at: CREATED.to_string(),
                 built_by: None,
+                vector_encoding: None,
                 alias_threshold: threshold,
             })
             .unwrap()
@@ -2201,5 +2220,57 @@ fn a_device_on_the_delta_chain_answers_as_each_base_does() {
             .unwrap();
             assert_eq!(views(name), fresh, "{name}, compacted");
         }
+    }
+}
+
+#[test]
+fn optional_vector_encoders_replay_g8_and_keep_the_existing_decoder() {
+    use super::vector_encoding::VectorEncoding;
+    for encoding in [
+        VectorEncoding::I8NormV1 {},
+        VectorEncoding::I8AngularNormV1 {},
+    ] {
+        let machine = Machine::new("scale_fit_replay");
+        let plan = machine.plan("p1", 1, &v1(), None);
+        let warehouse = Warehouse::open(&machine.warehouse).unwrap();
+        let report = assemble(&AssembleRequest {
+            plan: &plan,
+            warehouse: &warehouse,
+            kind: PackageKind::Base,
+            previous: None,
+            epoch: NEW,
+            out_dir: machine.dir.join("fitted"),
+            created_at: CREATED.to_string(),
+            built_by: None,
+            vector_encoding: Some(encoding),
+            alias_threshold: None,
+        })
+        .unwrap();
+        assert_eq!(
+            report.manifest.vector_encoding,
+            Some(serde_json::to_value(encoding).unwrap())
+        );
+        let segment = Segment::open(&report.out_dir.join("segment.oxv")).unwrap();
+        assert_eq!(segment.codec().name(), "i8-sym-vec");
+        let gates = machine.verify(&plan, "fitted", None);
+        assert!(gates.passed(), "{gates:?}");
+        assert!(gates
+            .gates
+            .iter()
+            .any(|g| g.gate == "G8" && g.status == GateStatus::Passed));
+        let refused = assemble(&AssembleRequest {
+            plan: &plan,
+            warehouse: &warehouse,
+            kind: PackageKind::Base,
+            previous: None,
+            epoch: EpochChoice::New(CodecSpec::F32),
+            out_dir: machine.dir.join("invalid"),
+            created_at: CREATED.to_string(),
+            built_by: None,
+            vector_encoding: Some(encoding),
+            alias_threshold: None,
+        })
+        .unwrap_err();
+        assert!(refused.to_string().contains("require i8-sym-vec"));
     }
 }
