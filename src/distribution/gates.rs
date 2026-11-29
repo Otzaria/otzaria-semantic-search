@@ -332,7 +332,16 @@ fn g1(manifest: &ReleaseManifest, segment: &Segment, content: &Content) -> Gate 
         faults.push(format!("{bad} scale(s) are not finite and positive"));
     }
     let components = content.slots * codec.clippable_components() as u64;
-    let clip = if !codec.can_clip() {
+    let clip = if codec.name() == "i8-sym-vec"
+        && manifest
+            .vector_encoding
+            .as_ref()
+            .and_then(|v| v.get("algorithm"))
+            .and_then(|v| v.as_str())
+            == Some("i8-angular-refine-v1")
+    {
+        "bounded source-only integer refinement, checked by G5".to_string()
+    } else if !codec.can_clip() {
         "no clipping in this codec".to_string()
     } else if components == 0 {
         "no component to clip: the segment ships no vector".to_string()

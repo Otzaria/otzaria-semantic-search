@@ -12,6 +12,8 @@ pub enum VectorEncoding {
     I8NormV1 {},
     #[serde(rename = "i8-angular-norm-v1")]
     I8AngularNormV1 {},
+    #[serde(rename = "i8-angular-refine-v1")]
+    I8AngularRefineV1 {},
 }
 
 impl VectorEncoding {
@@ -19,6 +21,7 @@ impl VectorEncoding {
         match name {
             "i8-angular-norm-v1" => Ok(Self::I8AngularNormV1 {}),
             "i8-norm-v1" => Ok(Self::I8NormV1 {}),
+            "i8-angular-refine-v1" => Ok(Self::I8AngularRefineV1 {}),
             _ => Err(format!("unknown vector encoding {name:?}")),
         }
     }
@@ -36,12 +39,13 @@ impl VectorEncoding {
         }
         let norm_squared: f64 = vector.iter().map(|x| f64::from(*x).powi(2)).sum();
         let (mut best_grid, mut best_dot, mut best_norm) = (base, 0.0f64, 1.0f64);
-        let steps = match self {
-            Self::I8NormV1 {} => 0,
-            Self::I8AngularNormV1 {} => 8,
+        let (last_step, step_size) = match self {
+            Self::I8NormV1 {} => (0, 0.001),
+            Self::I8AngularNormV1 {} => (8, 0.001),
+            Self::I8AngularRefineV1 {} => (32, 0.0005),
         };
-        for step in 0..=steps {
-            let grid = base * (1.0 + step as f32 * 0.001);
+        for step in 0..=last_step {
+            let grid = base * (1.0 + step as f32 * step_size);
             let (mut dot, mut norm) = (0.0f64, 0.0f64);
             for value in vector {
                 let code = f64::from((*value / grid).round().clamp(-127.0, 127.0));
@@ -56,6 +60,42 @@ impl VectorEncoding {
         }
         for (byte, value) in out.iter_mut().zip(vector) {
             *byte = ((*value / best_grid).round().clamp(-127.0, 127.0) as i8) as u8;
+        }
+        if matches!(self, Self::I8AngularRefineV1 {}) {
+            // With all other integer coordinates fixed, the maximum of
+            // (d + x*k)/sqrt(n + k*k) is at k=x*n/d. Check its two integer
+            // neighbours, bounded to the existing codec's [-127,127]. Every
+            // accepted update strictly improves cosine; ties keep old bytes.
+            // Two deterministic sweeps use the source vector only.
+            for _ in 0..2 {
+                let mut changed = false;
+                for (byte, value) in out.iter_mut().zip(vector) {
+                    let x = f64::from(*value);
+                    let old = f64::from(*byte as i8);
+                    let without_dot = best_dot - x * old;
+                    let without_norm = best_norm - old * old;
+                    if without_dot <= 0.0 || without_norm <= 0.0 {
+                        continue;
+                    }
+                    let optimum = (x * without_norm / without_dot).clamp(-127.0, 127.0);
+                    let (mut code, mut dot, mut norm) = (old, best_dot, best_norm);
+                    for candidate in [optimum.floor(), optimum.ceil()] {
+                        let d = without_dot + x * candidate;
+                        let n = without_norm + candidate * candidate;
+                        if d > 0.0 && n > 0.0 && d * d * norm > dot * dot * n {
+                            (code, dot, norm) = (candidate, d, n);
+                        }
+                    }
+                    if code != old {
+                        *byte = (code as i8) as u8;
+                        (best_dot, best_norm) = (dot, norm);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
         (norm_squared / best_norm).sqrt() as f32
     }
@@ -72,9 +112,14 @@ mod tests {
             serde_json::to_value(VectorEncoding::I8AngularNormV1 {}).unwrap(),
             serde_json::json!({"algorithm":"i8-angular-norm-v1"})
         );
+        assert_eq!(
+            serde_json::to_value(VectorEncoding::parse("i8-angular-refine-v1").unwrap()).unwrap(),
+            serde_json::json!({"algorithm":"i8-angular-refine-v1"})
+        );
         for bad in [
             r#"{"algorithm":"future"}"#,
             r#"{"algorithm":"i8-angular-norm-v1","steps":8}"#,
+            r#"{"algorithm":"i8-angular-refine-v1","steps":32}"#,
         ] {
             assert!(serde_json::from_str::<VectorEncoding>(bad).is_err());
         }
@@ -115,5 +160,48 @@ mod tests {
             );
             assert_eq!(new, again);
         }
+    }
+
+    #[test]
+    fn refinement_improves_source_angles_and_preserves_norm_without_query_inputs() {
+        let mut improved = 0;
+        for seed in 1..=48 {
+            let x: Vec<f32> = (0..768)
+                .map(|d| ((d * 73 + seed * 13) as f32).sin() * 0.03)
+                .collect();
+            let mut before = vec![0; x.len()];
+            let mut after = vec![0; x.len()];
+            VectorEncoding::I8AngularNormV1 {}.encode(&x, &mut before);
+            let scale = VectorEncoding::I8AngularRefineV1 {}.encode(&x, &mut after);
+            let cosine = |codes: &[u8]| {
+                let (mut d, mut n, mut xx) = (0.0f64, 0.0f64, 0.0f64);
+                for (a, b) in x.iter().zip(codes) {
+                    let a = f64::from(*a);
+                    let b = f64::from(*b as i8);
+                    d += a * b;
+                    n += b * b;
+                    xx += a * a;
+                }
+                (d / (n * xx).sqrt(), n, xx)
+            };
+            let old = cosine(&before);
+            let new = cosine(&after);
+            assert!(new.0 + 1e-12 >= old.0);
+            improved += usize::from(new.0 > old.0 + 1e-10);
+            assert!((f64::from(scale).powi(2) * new.1 / new.2 - 1.0).abs() < 2e-7);
+            let mut repeated = vec![0; x.len()];
+            assert_eq!(
+                VectorEncoding::I8AngularRefineV1 {}.encode(&x, &mut repeated),
+                scale
+            );
+            assert_eq!(after, repeated);
+        }
+        assert!(improved >= 24, "only {improved} vectors improved");
+        let mut zero = [1; 768];
+        assert_eq!(
+            VectorEncoding::I8AngularRefineV1 {}.encode(&[0.0; 768], &mut zero),
+            0.0
+        );
+        assert_eq!(zero, [0; 768]);
     }
 }

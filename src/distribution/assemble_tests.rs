@@ -2229,6 +2229,7 @@ fn optional_vector_encoders_replay_g8_and_keep_the_existing_decoder() {
     for encoding in [
         VectorEncoding::I8NormV1 {},
         VectorEncoding::I8AngularNormV1 {},
+        VectorEncoding::I8AngularRefineV1 {},
     ] {
         let machine = Machine::new("scale_fit_replay");
         let plan = machine.plan("p1", 1, &v1(), None);
