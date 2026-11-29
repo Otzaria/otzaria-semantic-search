@@ -5,20 +5,282 @@ use super::codec::Codec;
 use super::kernel::{dot_f32, nibbles_scalar, select, PreparedQuery};
 use super::reader::Segment;
 use super::scan::{
-    queries_per_pass, scan, scan_many, scan_reporting, scan_with, scan_with_penalties,
-    score_slots_many, DuplicateSlots, Link, ReverseLink, ScanPenalties, ScanRequest, ScanSegment,
-    ScanSet, LINK_UNRESOLVED, MIN_SLOTS_PER_THREAD, QUERIES_PER_PASS,
+    queries_per_pass, scan, scan_many, scan_reporting, scan_selected, scan_with,
+    scan_with_penalties, score_slots_many, DuplicateSlots, Link, ReverseLink, ScanPenalties,
+    ScanRequest, ScanSegment, ScanSet, LINK_UNRESOLVED, MIN_SLOTS_PER_THREAD, QUERIES_PER_PASS,
 };
 use super::testing::{key, random_books, spec, write_segment, Random, TempDir, TestBook};
 use crate::cancellation::{probe, CancellationToken, SCAN_CHECK_INTERVAL};
 use crate::distribution::package::PackageKind;
 use crate::errors::VectorStoreError;
 use crate::semantic::chunk_key::ChunkKey;
-use crate::semantic::resolve::{BookSet, SlotRef, VectorHit, MAX_RECORDS_PER_HIT};
+use crate::semantic::resolve::{BookSet, SelectedSlot, SlotRef, VectorHit, MAX_RECORDS_PER_HIT};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DIM: usize = 64;
+
+#[test]
+fn selected_slots_use_live_roles_before_top_k_at_every_codec() {
+    use crate::semantic::oxv::occurrence::ALIAS_WINDOW;
+    let dir = TempDir::new("selected_roles");
+    let mut book = TestBook::named("id:7");
+    for (slot, cosine) in [1.0_f32, 0.95, 0.90, 0.85].into_iter().enumerate() {
+        let mut vector = vec![0.0; DIM];
+        vector[0] = cosine;
+        vector[1] = (1.0 - cosine * cosine).sqrt();
+        book.primary.push((key(slot as u64), slot as u32, vector));
+    }
+    let vectors: Vec<_> = book.primary.iter().map(|(_, _, v)| v.as_slice()).collect();
+    for codec in [
+        int8(&vectors),
+        per_vector(&vectors),
+        rotated(&vectors),
+        Codec::f32(DIM).unwrap(),
+    ] {
+        let path = dir.join(codec.name());
+        write_segment(
+            &path,
+            spec(PackageKind::Base, 0, 1),
+            codec,
+            &[book.clone()],
+            &[],
+        );
+        let segment = Segment::open(&path).unwrap();
+        let views = [ScanSegment {
+            segment: &segment,
+            deleted: &[],
+            links: &[],
+        }];
+        let set = ScanSet {
+            segments: &views,
+            reverse_links: &[],
+        };
+        let query = PreparedQuery::new(&book.primary[0].2, segment.codec()).unwrap();
+        let selected: Vec<_> = [(1, ALIAS_WINDOW), (2, 0), (3, 1)]
+            .into_iter()
+            .map(|(slot, window)| SelectedSlot {
+                slot: SlotRef {
+                    seg: 0,
+                    slot,
+                    key: segment.key(slot),
+                },
+                window,
+            })
+            .collect();
+        let request = ScanRequest {
+            top_k: 1,
+            books: None,
+            threads: 1,
+            window_penalty: 0.1,
+        };
+        let penalties = ScanPenalties {
+            window: 0.1,
+            alias: 0.2,
+        };
+        let found = scan_selected(
+            &set,
+            &query,
+            &request,
+            &selected,
+            penalties,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(found[0].key, segment.key(2), "{}", segment.codec().name());
+        assert_eq!(found[0].window, 0);
+        let found = scan_selected(
+            &set,
+            &query,
+            &request,
+            &selected,
+            ScanPenalties {
+                alias: 0.01,
+                ..penalties
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(found[0].key, segment.key(1));
+        assert_eq!(found[0].window, ALIAS_WINDOW);
+        assert_eq!(found[0].applied_penalty, 0.01);
+        assert_eq!(
+            segment.slot_window(found[0].slot),
+            0,
+            "the stored outside role must not win"
+        );
+        let mut repeated = selected.clone();
+        repeated.extend(selected.iter().rev());
+        let all = scan_selected(
+            &set,
+            &query,
+            &ScanRequest {
+                top_k: 10,
+                ..request
+            },
+            &repeated,
+            penalties,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(all.len(), 3, "duplicate selections do not spend top-k");
+        assert!(
+            all.iter().all(|hit| hit.key != segment.key(0)),
+            "unselected best vector is absent"
+        );
+        let primary = SelectedSlot {
+            window: 0,
+            ..selected[0]
+        };
+        for same_key in [vec![selected[0], primary], vec![primary, selected[0]]] {
+            let found = scan_selected(
+                &set,
+                &query,
+                &request,
+                &same_key,
+                penalties,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].key, segment.key(1));
+            assert_eq!(
+                found[0].window, 0,
+                "the cheaper allowed role wins in either order"
+            );
+            assert_eq!(found[0].applied_penalty, 0.0);
+        }
+    }
+}
+
+#[test]
+fn selected_slots_ignore_stale_deleted_and_missing_positions() {
+    let fixture = Fixture::new(2, 8, 427, per_vector);
+    let views = fixture.scan_segments();
+    let set = ScanSet {
+        segments: &views,
+        reverse_links: &fixture.reverse,
+    };
+    let segment = &fixture.segments[0];
+    let mut selected = vec![
+        SelectedSlot {
+            slot: SlotRef {
+                seg: 0,
+                slot: 0,
+                key: segment.key(0),
+            },
+            window: 0,
+        },
+        SelectedSlot {
+            slot: SlotRef {
+                seg: 0,
+                slot: 3,
+                key: segment.key(3),
+            },
+            window: 0,
+        },
+        SelectedSlot {
+            slot: SlotRef {
+                seg: 0,
+                slot: 4,
+                key: key(99_999),
+            },
+            window: 0,
+        },
+        SelectedSlot {
+            slot: SlotRef {
+                seg: u16::MAX,
+                slot: 0,
+                key: key(0),
+            },
+            window: 0,
+        },
+        SelectedSlot {
+            slot: SlotRef {
+                seg: 0,
+                slot: u32::MAX,
+                key: key(0),
+            },
+            window: 0,
+        },
+    ];
+    let query = PreparedQuery::new(&Random(428).unit(DIM), segment.codec()).unwrap();
+    let request = ScanRequest {
+        top_k: 10,
+        books: None,
+        threads: 1,
+        window_penalty: 0.04,
+    };
+    let penalties = ScanPenalties {
+        window: 0.04,
+        alias: 0.02,
+    };
+    let found = scan_selected(
+        &set,
+        &query,
+        &request,
+        &selected,
+        penalties,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].slot, 0);
+    selected.clear();
+    assert!(scan_selected(
+        &set,
+        &query,
+        &request,
+        &selected,
+        penalties,
+        &CancellationToken::new()
+    )
+    .unwrap()
+    .is_empty());
+}
+
+#[test]
+fn selected_slots_stop_during_scoring_without_returning_partial_hits() {
+    let fixture = Fixture::new(2, 600, 429, per_vector);
+    let views = fixture.scan_segments();
+    let set = ScanSet {
+        segments: &views,
+        reverse_links: &fixture.reverse,
+    };
+    let segment = &fixture.segments[0];
+    let selected: Vec<_> = (0..segment.slot_count())
+        .map(|slot| SelectedSlot {
+            slot: SlotRef {
+                seg: 0,
+                slot,
+                key: segment.key(slot),
+            },
+            window: 0,
+        })
+        .collect();
+    let query = PreparedQuery::new(&Random(430).unit(DIM), segment.codec()).unwrap();
+    let token = CancellationToken::new();
+    let (result, seen) = probe::cancelling_at(&token, SCAN_CHECK_INTERVAL, || {
+        scan_selected(
+            &set,
+            &query,
+            &ScanRequest {
+                top_k: 10,
+                books: None,
+                threads: 1,
+                window_penalty: 0.04,
+            },
+            &selected,
+            ScanPenalties {
+                window: 0.04,
+                alias: 0.02,
+            },
+            &token,
+        )
+    });
+    assert!(matches!(result, Err(VectorStoreError::Cancelled)));
+    assert_eq!(seen.last(), Some(&SCAN_CHECK_INTERVAL));
+}
 
 /// A base and a delta over it: the base's books, the delta's new books, extras across
 /// books, foreign records linked into the base, a few deleted slots.

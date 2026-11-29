@@ -40,7 +40,7 @@ use otzaria_semantic_search::semantic::official_index::{
     LocalModel, OfficialIndexConfig, OfficialSemanticIndex, ReloadOutcome,
 };
 use otzaria_semantic_search::semantic::resolve::{
-    BookSet, CandidateResolver, ResolveError, ResolvedLine, SlotRef, VectorHit,
+    BookSet, CandidateResolver, ResolveError, ResolvedLine, SelectedSlot, SlotRef, VectorHit,
 };
 use otzaria_semantic_search::semantic::segment_set::{
     install_package, InstallExpectation, InstallSource, SegmentSet,
@@ -373,6 +373,138 @@ fn mode(mode: SearchMode) -> HybridSearchParams {
         force_mode: Some(mode),
         ..Default::default()
     }
+}
+
+struct RangeSelection {
+    index: FakeResolver,
+    slot: Option<SelectedSlot>,
+    asked: Mutex<Vec<u64>>,
+}
+
+impl CandidateResolver for RangeSelection {
+    fn generation(&self) -> u64 {
+        if self.slot.is_some() {
+            101
+        } else {
+            102
+        }
+    }
+
+    fn selected_slots(
+        &self,
+        _filters: Option<&SearchFilters>,
+        set_generation: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<SelectedSlot>>, ResolveError> {
+        if cancel.is_cancelled() {
+            return Err(ResolveError::Cancelled);
+        }
+        self.asked.lock().unwrap().push(set_generation);
+        Ok(Some(self.slot.into_iter().collect()))
+    }
+
+    fn admissible_books(
+        &self,
+        _filters: Option<&SearchFilters>,
+    ) -> Result<Option<BookSet>, ResolveError> {
+        panic!("an exclusive range selection must not widen to a book scan")
+    }
+
+    fn resolve(
+        &self,
+        hits: &[VectorHit],
+        filters: Option<&SearchFilters>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ResolvedLine>, ResolveError> {
+        assert!(hits
+            .iter()
+            .all(|hit| Some(hit.key) == self.slot.map(|selected| selected.slot.key)));
+        self.index.resolve(hits, filters, cancel)
+    }
+}
+
+#[test]
+fn official_line_ranges_use_the_exclusive_live_selection_and_its_generation() {
+    let dir = TempDir::new("line_range_selection");
+    let (model_path, vectors) = install(&dir);
+    let set = SegmentSet::open(&vectors).unwrap();
+    let segment = &set.segments()[0];
+    let slot = SlotRef {
+        seg: 0,
+        slot: 0,
+        key: segment.key(0),
+    };
+    let mut query = vec![0.0; DIM as usize];
+    assert!(set.decode_slot(&slot, &mut query));
+    let mut resolver = RangeSelection {
+        index: FakeResolver::of_the_corpus(),
+        slot: Some(SelectedSlot { slot, window: 0 }),
+        asked: Mutex::new(Vec::new()),
+    };
+    let coordinator = HybridCoordinator::with_official_index(open_official(&vectors, &model_path));
+    let params = HybridSearchParams {
+        query_vector: Some(query),
+        force_mode: Some(SearchMode::SemanticOnly),
+        ranking: Some(RankingProfile {
+            foundational_candidate_share: 0.0,
+            semantic_threshold: 0.0,
+            ..RankingProfile::default()
+        }),
+        ..Default::default()
+    };
+    let first = coordinator
+        .search_cancellable(
+            "טווח נבחר",
+            vec![],
+            &params,
+            &resolver,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(!first.results.is_empty());
+    assert!(first.fallback_reason.is_none());
+    assert_eq!(*resolver.asked.lock().unwrap(), vec![set.generation()]);
+    resolver.slot = None;
+    let empty = coordinator
+        .search_cancellable(
+            "טווח נבחר",
+            vec![],
+            &params,
+            &resolver,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(empty.results.is_empty());
+    assert!(empty.fallback_reason.is_none());
+}
+
+#[test]
+fn official_line_ranges_are_not_silently_ignored_by_an_older_resolver() {
+    let dir = TempDir::new("line_range_unsupported");
+    let (model_path, vectors) = install(&dir);
+    let coordinator = HybridCoordinator::with_official_index(open_official(&vectors, &model_path));
+    let filters = serde_json::from_value(serde_json::json!({
+        "line_ranges": [{"file_path": GENESIS, "start": 1, "end": 2}]
+    }))
+    .unwrap();
+    let result = coordinator
+        .search_cancellable(
+            LINES[0].2,
+            vec![lexical(LINES[0].0, GENESIS, LINES[0].2, 100.0)],
+            &HybridSearchParams {
+                filters: Some(filters),
+                ..mode(SearchMode::SemanticOnly)
+            },
+            &FakeResolver::of_the_corpus(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(result.results.is_empty());
+    assert!(!result.semantic_available);
+    assert!(result
+        .fallback_reason
+        .unwrap()
+        .contains("does not support line ranges"));
 }
 
 /// Every file of the set with its size and content digest: what "opening it did not write

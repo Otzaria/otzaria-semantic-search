@@ -665,6 +665,23 @@ pub struct HybridSearchResult {
     pub telemetry: Option<crate::telemetry::SearchTelemetry>,
 }
 
+/// A union member of a line selection, using the live book identity and zero-based ordinals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookLineRange {
+    pub file_path: String,
+    pub start: u32,
+    /// Exclusive; `None` includes the rest of the book.
+    pub end: Option<u32>,
+}
+
+impl BookLineRange {
+    pub fn contains(&self, book: &str, ordinal: u64) -> bool {
+        self.file_path == book
+            && ordinal >= u64::from(self.start)
+            && self.end.is_none_or(|end| ordinal < u64::from(end))
+    }
+}
+
 /// Filters applied during the search process.
 ///
 /// # Contract
@@ -693,6 +710,9 @@ pub struct SearchFilters {
     /// Facet paths, e.g. `["/מקרא/תורה", "/author/רש״י"]`.
     pub facets: Option<Vec<String>>,
     pub include_pdf: Option<bool>,
+    /// Ranges are OR-ed, then intersected with the other filters before top-k.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_ranges: Option<Vec<BookLineRange>>,
 }
 
 impl SearchFilters {
@@ -701,7 +721,10 @@ impl SearchFilters {
     /// Stays in lockstep with [`SearchFilters::matches`]: whenever this returns
     /// `true`, `matches` accepts every candidate.
     pub fn is_empty(&self) -> bool {
-        active(&self.book_paths).is_none() && active(&self.facets).is_none() && !self.excludes_pdf()
+        active(&self.book_paths).is_none()
+            && active(&self.facets).is_none()
+            && active(&self.line_ranges).is_none()
+            && !self.excludes_pdf()
     }
 
     /// Whether PDF books are filtered out. See the type-level contract.
@@ -727,6 +750,7 @@ impl SearchFilters {
 
         Some(CompiledFilters {
             book_paths: active(&self.book_paths),
+            line_ranges: active(&self.line_ranges),
             facet_groups,
             excludes_pdf: self.excludes_pdf(),
         })
@@ -747,6 +771,7 @@ impl SearchFilters {
 /// [`SearchFilters`] with its facet paths pre-grouped by dimension.
 pub struct CompiledFilters<'a> {
     book_paths: Option<&'a [String]>,
+    line_ranges: Option<&'a [BookLineRange]>,
     /// Index 0 is the category tree; `i + 1` is `FACET_DIMENSION_ROOTS[i]`.
     facet_groups: [Vec<&'a str>; FACET_GROUP_COUNT],
     excludes_pdf: bool,
@@ -756,18 +781,29 @@ impl CompiledFilters<'_> {
     /// Whether `meta` passes every active filter.
     pub fn matches(&self, meta: &VectorMetadata) -> bool {
         self.matches_book(&meta.source_book_key, &meta.facets, meta.is_pdf)
+            && self.matches_line(&meta.source_book_key, meta.segment)
+    }
+
+    pub fn matches_line(&self, book_key: &str, ordinal: u64) -> bool {
+        self.line_ranges
+            .is_none_or(|ranges| ranges.iter().any(|range| range.contains(book_key, ordinal)))
     }
 
     /// Whether a book — its key, its facets, whether it is a PDF — passes every active
-    /// filter. Every filter here is a property of the book, so this is the whole of
-    /// [`Self::matches`], and what a host applies to its live books to decide which a
-    /// semantic search may return lines from: the same rule as the lexical path, by
-    /// construction.
+    /// book-level filter. A range restricts this to its books; its line boundaries are
+    /// checked separately by [`Self::matches_line`] before candidate selection.
     pub fn matches_book(&self, book_key: &str, facets: &[String], is_pdf: bool) -> bool {
         if let Some(paths) = self.book_paths {
             if !paths.iter().any(|path| path == book_key) {
                 return false;
             }
+        }
+
+        if self
+            .line_ranges
+            .is_some_and(|ranges| !ranges.iter().any(|range| range.file_path == book_key))
+        {
+            return false;
         }
 
         if self.excludes_pdf && is_pdf {
@@ -805,7 +841,7 @@ fn facet_dimension(path: &str) -> usize {
 }
 
 /// Returns the values of a filter list, or `None` when it does not filter.
-fn active(values: &Option<Vec<String>>) -> Option<&[String]> {
+fn active<T>(values: &Option<Vec<T>>) -> Option<&[T]> {
     match values {
         Some(values) if !values.is_empty() => Some(values),
         _ => None,
@@ -1405,6 +1441,63 @@ mod tests {
     // ── filter semantics ──
 
     #[test]
+    fn line_ranges_filter_before_any_candidate_limit() {
+        let filters: SearchFilters = serde_json::from_value(serde_json::json!({
+            "line_ranges": [{"file_path": "id:7", "start": 2, "end": 4}]
+        }))
+        .unwrap();
+        assert!(!filters.is_empty());
+        let mut line = meta();
+        line.source_book_key = "id:7".into();
+        for (ordinal, accepted) in [(1, false), (2, true), (3, true), (4, false)] {
+            line.segment = ordinal;
+            assert_eq!(filters.matches(&line), accepted, "line {ordinal}");
+        }
+        line.segment = 2;
+        line.source_book_key = "uid:7".into();
+        assert!(!filters.matches(&line), "source identity is exact");
+    }
+
+    #[test]
+    fn line_ranges_union_intersects_book_filters_and_allows_an_open_end() {
+        let filters: SearchFilters = serde_json::from_value(serde_json::json!({
+            "facets": ["/author/משה רבנו"],
+            "line_ranges": [
+                {"file_path": "id:7", "start": 2, "end": 4},
+                {"file_path": "id:8", "start": 10, "end": null}
+            ]
+        }))
+        .unwrap();
+        let mut line = meta();
+        line.facets = vec!["/author/משה רבנו".into()];
+        line.source_book_key = "id:8".into();
+        line.segment = u32::MAX as u64;
+        assert!(filters.matches(&line));
+        line.segment = 9;
+        assert!(!filters.matches(&line));
+        line.segment = 10;
+        line.facets = vec!["/author/אחר".into()];
+        assert!(!filters.matches(&line));
+    }
+
+    #[test]
+    fn empty_line_ranges_keep_legacy_filters_and_invalid_ranges_admit_nothing() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"line_ranges": []}),
+        ] {
+            let filters: SearchFilters = serde_json::from_value(value).unwrap();
+            assert!(filters.is_empty());
+            assert!(filters.matches(&meta()));
+        }
+        let filters: SearchFilters = serde_json::from_value(serde_json::json!({
+            "line_ranges": [{"file_path": "otzaria/tanach/genesis.txt", "start": 4, "end": 2}]
+        }))
+        .unwrap();
+        assert!(!filters.matches(&meta()));
+    }
+
+    #[test]
     fn no_filters_accepts_everything() {
         let filters = SearchFilters::default();
         assert!(filters.is_empty());
@@ -1421,6 +1514,7 @@ mod tests {
             book_paths: Some(vec![]),
             facets: Some(vec![]),
             include_pdf: None,
+            line_ranges: Some(vec![]),
         };
         assert!(
             filters.is_empty(),

@@ -881,6 +881,7 @@ fn filters_select_the_same_documents_the_lexical_facets_would() {
     assert_eq!(
         semantic_search(Some(SearchFilters {
             include_pdf: Some(true),
+            line_ranges: Some(vec![]),
             ..Default::default()
         })),
         4
@@ -904,6 +905,7 @@ fn empty_filter_lists_do_not_empty_the_result_set() {
                 book_paths: Some(vec![]),
                 facets: Some(vec![]),
                 include_pdf: None,
+                line_ranges: Some(vec![]),
             }),
             ..Default::default()
         })

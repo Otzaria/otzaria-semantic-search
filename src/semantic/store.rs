@@ -1032,6 +1032,7 @@ mod tests {
             book_paths: Some(vec![]),
             facets: Some(vec![]),
             include_pdf: Some(true),
+            line_ranges: Some(vec![]),
         };
         let hits = store
             .search(&[1.0, 0.0, 0.0, 0.0], 10, Some(&empty_everything))
@@ -1055,6 +1056,29 @@ mod tests {
             .search(&[1.0, 0.0, 0.0, 0.0], 10, Some(&filters))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn line_ranges_select_a_lower_scoring_line_before_top_k() {
+        let dir = TempDir::new("line_ranges");
+        let store = store(&dir, 4);
+        let mut inside = sample_metadata("inside", "id:7");
+        inside.segment = 2;
+        store
+            .insert_batch(&[
+                (sample_metadata("outside", "id:7"), vec![1.0, 0.0, 0.0, 0.0]),
+                (inside, vec![0.9, 0.4358899, 0.0, 0.0]),
+            ])
+            .unwrap();
+        let filters: SearchFilters = serde_json::from_value(serde_json::json!({
+            "line_ranges": [{"file_path": "id:7", "start": 2, "end": 3}]
+        }))
+        .unwrap();
+        let hits = store
+            .search(&[1.0, 0.0, 0.0, 0.0], 1, Some(&filters))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].metadata.semantic_id, "inside");
     }
 
     #[test]

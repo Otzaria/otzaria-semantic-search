@@ -377,23 +377,29 @@ impl SemanticSide {
             }
             Self::Official(index) => index,
         };
-        let books = resolver.admissible_books(filters)?;
-        let unreached = match &books {
-            Some(_) => resolver.unreached(filters, index.generation(), cancel)?,
-            None => Vec::new(),
-        };
         let scan_started = std::time::Instant::now();
-        let hits = index.search_hits_with_penalties(
-            query_vector,
-            top_k,
-            books.as_ref(),
-            &unreached,
-            ScanPenalties {
-                window: window_penalty,
-                alias: alias_penalty,
-            },
-            cancel,
-        )?;
+        let penalties = ScanPenalties {
+            window: window_penalty,
+            alias: alias_penalty,
+        };
+        let hits =
+            if let Some(selected) = resolver.selected_slots(filters, index.generation(), cancel)? {
+                index.search_selected_hits(query_vector, top_k, &selected, penalties, cancel)?
+            } else {
+                let books = resolver.admissible_books(filters)?;
+                let unreached = match &books {
+                    Some(_) => resolver.unreached(filters, index.generation(), cancel)?,
+                    None => Vec::new(),
+                };
+                index.search_hits_with_penalties(
+                    query_vector,
+                    top_k,
+                    books.as_ref(),
+                    &unreached,
+                    penalties,
+                    cancel,
+                )?
+            };
         telemetry.scan_ms = Some(scan_started.elapsed().as_millis() as u64);
         telemetry.semantic_hits = hits.len().min(u32::MAX as usize) as u32;
         cancel.checkpoint()?;
