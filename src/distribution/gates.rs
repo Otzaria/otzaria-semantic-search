@@ -53,7 +53,9 @@ pub const G5_ROT_MIN_P001_COSINE: f64 = 0.99;
 pub const G6_ROT_MIN_RECALL_AT_10: f64 = 0.98;
 pub const G6_ROT_MIN_RECALL_AT_50: f64 = 0.98;
 /// G7: the largest base, in bytes.
-pub const G7_MAX_BASE_BYTES: u64 = 4_000_000_000;
+// Full native-width libraries can exceed 4 GB without exceeding the OXV u64
+// layout. This is a distribution budget, not a target-device RAM/latency claim.
+pub const G7_MAX_BASE_BYTES: u64 = 16_000_000_000;
 /// G7: the largest delta, as a fraction of its base; a larger one is published as a base.
 pub const G7_MAX_DELTA_RATIO: f64 = 0.15;
 /// G10: the most a base and its deltas should be, as a multiple of the base; past it the
@@ -878,7 +880,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn g7_base_budget_includes_four_decimal_gigabytes_and_rejects_one_byte_more() {
+    fn g7_base_budget_includes_sixteen_decimal_gigabytes_and_rejects_one_byte_more() {
         use crate::distribution::package::PackageCounts;
         use crate::semantic::oxv::writer::{SegmentSpec, WrittenSegment};
         use crate::semantic::versioning::{test_identity, test_provenance};
@@ -889,8 +891,13 @@ mod tests {
                 (3_889_391_688, true),
                 (3_999_999_999, true),
                 (4_000_000_000, true),
-                (4_000_000_001, false),
-                (u64::from(u32::MAX), false),
+                (4_000_000_001, true),
+                (u64::from(u32::MAX), true),
+                (9_132_695_040, true),
+                (15_999_999_999, true),
+                (16_000_000_000, true),
+                (16_000_000_001, false),
+                (u64::MAX, false),
             ] {
                 let written = WrittenSegment {
                     path: PathBuf::new(),
@@ -921,7 +928,7 @@ mod tests {
                     "{kind:?}, {size}: {}",
                     verdict.detail
                 );
-                assert!(verdict.detail.contains("at most 4000000000"));
+                assert!(verdict.detail.contains("at most 16000000000"));
             }
         }
         assert_eq!(G7_MAX_DELTA_RATIO, 0.15);
