@@ -46,6 +46,7 @@ pub mod oxv;
 // the dependency declarations in `Cargo.toml`; `tests/onnx_backend.rs` fails if the
 // spellings drift apart.
 mod berel_clean;
+mod daas_clean;
 #[cfg(all(
     feature = "onnx-backend",
     any(

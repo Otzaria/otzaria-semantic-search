@@ -1,0 +1,40 @@
+{
+  "source": "daas_review_v1/native_codec/old_dev frozen audit",
+  "indices": [
+    0,
+    1,
+    2,
+    3,
+    100,
+    128,
+    202,
+    314,
+    516,
+    1024
+  ],
+  "normalization": "published Daas",
+  "source_norm": "float32 rotated energies accumulated float64",
+  "source_codec_sha256": "7e38a5b60f15acb23ba3ce695fc3c2eeeafa1c35d643efed82fdd6679a968225",
+  "files": {
+    "codec_params.bin": {
+      "bytes": 263700,
+      "sha256": "7e38a5b60f15acb23ba3ce695fc3c2eeeafa1c35d643efed82fdd6679a968225"
+    },
+    "codes.bin": {
+      "bytes": 1920,
+      "sha256": "733106940ae27916d75ab4a626319e550759227ac9f818cec26899cdf8ddd063"
+    },
+    "expected_decoded.bin": {
+      "bytes": 10240,
+      "sha256": "86d39e71b6ef1db7a6cbe64bd8deb27193b507c231af059e8987696ea6250e8a"
+    },
+    "original_documents.bin": {
+      "bytes": 10240,
+      "sha256": "22f030b0379a33a85e0c4081ed3ca5e51f5f4d6bb3427974f548f7c28bfc6c9c"
+    },
+    "scales.bin": {
+      "bytes": 40,
+      "sha256": "be1da6e66aaa78eb41529d0ed128426f38fe9c87bf9bf5ba85d6b0de2a77a9e8"
+    }
+  }
+}

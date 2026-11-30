@@ -2274,3 +2274,146 @@ fn optional_vector_encoders_replay_g8_and_keep_the_existing_decoder() {
         assert!(refused.to_string().contains("require i8-sym-vec"));
     }
 }
+
+#[test]
+fn rotated_source_norm_binds_identity_replays_and_preserves_clips_into_g1() {
+    use super::vector_encoding::{VectorEncoding, ROT_HEAD_SOURCE_NORM_V1};
+    let machine = Machine::new("rot_source_policy_replay");
+    let mut plan = machine.plan("p1", 1, &v1(), None);
+    let warehouse = Warehouse::open(&machine.warehouse).unwrap();
+    let dim = warehouse.dim();
+    let head = dim - 16;
+    let mut rotation = vec![0.; dim * dim];
+    for d in 0..dim {
+        rotation[d * dim + d] = 1.;
+    }
+    // Deliberately tight tail bounds: this fixture must actually clip, not report a
+    // vacuous zero counter. Norm correction leaves the codes unchanged.
+    let codec = Codec::rot_i8i4(
+        dim,
+        head,
+        16,
+        vec![1.; head],
+        vec![-0.001; 16],
+        vec![0.001; 16],
+        rotation,
+    )
+    .unwrap();
+    let run = |plan: &Plan, kind, previous, epoch, out: &str, encoding| {
+        let warehouse = Warehouse::open(&machine.warehouse).unwrap();
+        assemble(&AssembleRequest {
+            plan,
+            warehouse: &warehouse,
+            kind,
+            previous,
+            epoch,
+            out_dir: machine.dir.join(out),
+            created_at: CREATED.to_string(),
+            built_by: None,
+            vector_encoding: encoding,
+            alias_threshold: None,
+        })
+    };
+    let source = run(
+        &plan,
+        PackageKind::Base,
+        None,
+        EpochChoice::Given(codec.clone()),
+        "source",
+        Some(VectorEncoding::RotHeadSourceNormV1 {}),
+    )
+    .unwrap();
+    assert_eq!(
+        source
+            .manifest
+            .identity
+            .store
+            .vector_normalization
+            .as_deref(),
+        Some(ROT_HEAD_SOURCE_NORM_V1)
+    );
+    assert_ne!(
+        source.manifest.identity.identity_digest(),
+        release_identity(&plan.manifest.identity, &codec).identity_digest()
+    );
+    assert!(source.clipped_components > 0);
+    let checked = machine.verify(&plan, "source", None);
+    assert_eq!(
+        checked
+            .gates
+            .iter()
+            .find(|x| x.gate == "G8")
+            .unwrap()
+            .status,
+        GateStatus::Passed
+    );
+    let g1 = checked.gates.iter().find(|x| x.gate == "G1").unwrap();
+    assert_eq!(g1.status, GateStatus::Failed);
+    assert!(g1.detail.contains("clipped"), "{g1:?}");
+    // Exact same vector codes and codec epoch, but legacy scale policy.
+    let legacy = run(
+        &plan,
+        PackageKind::Base,
+        None,
+        EpochChoice::Given(codec.clone()),
+        "legacy",
+        None,
+    )
+    .unwrap();
+    let a = Segment::open(&source.out_dir.join(SEGMENT_FILE)).unwrap();
+    let b = Segment::open(&legacy.out_dir.join(SEGMENT_FILE)).unwrap();
+    assert_eq!(a.codec().params(), b.codec().params());
+    for slot in 0..a.slot_count() {
+        assert_eq!(a.vector(slot), b.vector(slot));
+    }
+    let previous = Ledger::open(&source.out_dir, Some(1)).unwrap();
+    let p2 = machine.plan("p2", 2, &v2(), Some(&previous));
+    assert!(run(
+        &p2,
+        PackageKind::Delta,
+        Some(&previous),
+        EpochChoice::Previous,
+        "mixed_delta",
+        None
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("identity"));
+    let delta = run(
+        &p2,
+        PackageKind::Delta,
+        Some(&previous),
+        EpochChoice::Previous,
+        "source_delta",
+        Some(VectorEncoding::RotHeadSourceNormV1 {}),
+    )
+    .unwrap();
+    assert_eq!(
+        delta.manifest.identity.identity_digest(),
+        source.manifest.identity.identity_digest()
+    );
+    assert_eq!(
+        machine
+            .verify(&p2, "source_delta", Some(&previous))
+            .gates
+            .iter()
+            .find(|x| x.gate == "G8")
+            .unwrap()
+            .status,
+        GateStatus::Passed
+    );
+    // A contradictory explicit planning identity is refused before making output.
+    plan.manifest.identity.store.vector_normalization = Some(ROT_HEAD_SOURCE_NORM_V1.to_string());
+    assert!(run(
+        &plan,
+        PackageKind::Base,
+        None,
+        EpochChoice::Given(codec),
+        "contradiction",
+        None
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("store.vector_normalization"));
+    assert!(!machine.dir.join("contradiction").exists());
+}

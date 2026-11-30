@@ -1360,20 +1360,20 @@ mod tests {
                 // Carried in both places, like the text version above, so both move.
                 "normalization_version",
                 ChunkerConfig {
-                    normalization_version: 4,
+                    normalization_version: 5,
                     ..ChunkerConfig::default()
                 },
                 ModelIdentity {
-                    normalization_version: 4,
+                    normalization_version: 5,
                     chunking_identity: ChunkerConfig {
-                        normalization_version: 4,
+                        normalization_version: 5,
                         ..ChunkerConfig::default()
                     }
                     .identity(),
                     ..truthful.clone()
                 },
-                4,
-                "1, 2, 3",
+                5,
+                "1, 2, 3, 4",
             ),
             (
                 // Only the configuration carries this one — the artifact carries the hash

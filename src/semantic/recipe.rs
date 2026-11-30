@@ -205,6 +205,8 @@ pub enum TextNormalizationRecipe {
     PardesClean1,
     /// BEREL HTML5/NFKC/Hebrew mark and quote normalization.
     BerelClean1,
+    /// Exact published Daas cleaner, without HTML unescape and with maqaf deletion.
+    DaasClean1,
 }
 
 impl TextNormalizationRecipe {
@@ -217,6 +219,7 @@ impl TextNormalizationRecipe {
             Self::AsSuppliedByCorpus => std::borrow::Cow::Borrowed(text),
             Self::PardesClean1 => std::borrow::Cow::Owned(super::pardes_clean::clean(text)),
             Self::BerelClean1 => std::borrow::Cow::Owned(super::berel_clean::clean(text)),
+            Self::DaasClean1 => std::borrow::Cow::Owned(super::daas_clean::clean(text)),
         }
     }
 }
@@ -281,6 +284,7 @@ recipe_versions!(TextNormalizationRecipe, "normalization_version", {
     AsSuppliedByCorpus => 1,
     PardesClean1 => 2,
     BerelClean1 => 3,
+    DaasClean1 => 4,
 });
 
 /// The three versions resolved together, once, before any of them is acted on.
@@ -379,9 +383,9 @@ mod tests {
             ),
             (
                 "normalization_version",
-                TextNormalizationRecipe::from_version(4).unwrap_err(),
-                4,
-                "1, 2, 3",
+                TextNormalizationRecipe::from_version(5).unwrap_err(),
+                5,
+                "1, 2, 3, 4",
             ),
         ] {
             match error {

@@ -182,9 +182,11 @@ Options for 'assemble':
   --alias-threshold <c>      For rot192-i8i4: a short line shares a neighbour's vector
                              when their cosine is at least c, e.g. 0.99 (default: none;
                              0 is none). A delta keeps its chain's
-  --vector-encoding <name>   Optional build strategy for i8-sym-vec: i8-norm-v1 or
-                             i8-angular-norm-v1. Recorded in release.json and replayed
-                             by G8; the existing i8 wire format and decoder stay unchanged
+  --vector-encoding <name>   Optional build strategy: i8-norm-v1 / i8-angular-norm-v1
+                             for i8-sym-vec, or rot-head-source-norm-v1 for rot192-i8i4.
+                             The rotated policy binds store.vector_normalization in
+                             the release identity. Recorded in release.json and replayed
+                             by G8; existing wire formats and decoders stay unchanged
   --keep-epoch               A base in the previous release's codec epoch
   --created-at <time>        The manifest's createdAt (default: now); the same inputs and
                              time give the same bytes

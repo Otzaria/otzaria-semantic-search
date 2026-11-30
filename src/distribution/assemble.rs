@@ -116,6 +116,23 @@ pub fn release_identity(plan_identity: &IndexVersion, codec: &Codec) -> IndexVer
     identity
 }
 
+/// Like the codec epoch, a build-side policy is bound into the emitted release identity.
+/// The planning identity may omit it, but may never contradict the explicit flag.
+fn release_identity_with_encoding(
+    plan: &IndexVersion,
+    codec: &Codec,
+    encoding: Option<VectorEncoding>,
+) -> Result<IndexVersion, PackError> {
+    let mut identity = release_identity(plan, codec);
+    if matches!(encoding, Some(VectorEncoding::RotHeadSourceNormV1 {})) {
+        identity.store.vector_normalization =
+            Some(crate::distribution::vector_encoding::ROT_HEAD_SOURCE_NORM_V1.to_string());
+    }
+    crate::distribution::vector_encoding::validate_identity(&identity, encoding)
+        .map_err(malformed)?;
+    Ok(identity)
+}
+
 /// Refuse a release in a format that stores `key_len` bytes of a key when two distinct keys
 /// of the plan — or, for a delta, of the plan and the release before — share them: a set
 /// could not tell their vectors apart.
@@ -185,6 +202,13 @@ pub(crate) fn check_warehouse(plan: &Plan, warehouse: &Warehouse) -> Result<(), 
 /// Assemble the release `request` describes. See the module documentation.
 pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackError> {
     let plan = request.plan;
+    if plan.manifest.identity.store.vector_normalization.is_some() {
+        crate::distribution::vector_encoding::validate_identity(
+            &plan.manifest.identity,
+            request.vector_encoding,
+        )
+        .map_err(malformed)?;
+    }
     let source_hashes = plan.book_source_hashes()?;
     let warehouse = request.warehouse;
     check_warehouse(plan, warehouse)?;
@@ -255,7 +279,11 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
     };
     if let Some(previous) = delta {
         let codec = kept_epoch.as_ref().expect("a delta keeps the epoch");
-        let identity = release_identity(&plan.manifest.identity, codec);
+        let identity = release_identity_with_encoding(
+            &plan.manifest.identity,
+            codec,
+            request.vector_encoding,
+        )?;
         previous.manifest.ensure_matches(
             &identity.identity_digest_hex(),
             Some(&hex(&codec.params_sha256())),
@@ -405,14 +433,11 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
         }
         (None, EpochChoice::Previous) => unreachable!("kept above"),
     };
-    if request.vector_encoding.is_some()
-        && codec.id() != crate::semantic::oxv::codec::CODEC_I8_SYM_VEC
-    {
-        return Err(malformed(
-            "vector encoding strategies require i8-sym-vec".to_string(),
-        ));
+    if let Some(encoding) = request.vector_encoding {
+        encoding.validate_codec(&codec).map_err(malformed)?;
     }
-    let identity = release_identity(&plan.manifest.identity, &codec);
+    let identity =
+        release_identity_with_encoding(&plan.manifest.identity, &codec, request.vector_encoding)?;
     identity.validate_complete()?;
     builder
         .set_codec(codec.clone(), identity.identity_digest())
@@ -650,8 +675,12 @@ fn write_vectors(
         }
         for vector in window[..chunk.len() * dim].chunks_exact(dim) {
             if let Some(encoding) = encoding {
-                let scale = encoding.encode(vector, &mut codes);
-                sink.push_encoded(&codes, Some(scale))?;
+                let encoded = encoding
+                    .encode_with_codec(codec, vector, &mut codes)
+                    .map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                    })?;
+                sink.push_encoded_counted(&codes, encoded.scale, encoded.clipped)?;
             } else {
                 sink.push_f32(vector)?;
             }

@@ -57,6 +57,7 @@ pub fn readable_store_identity() -> StoreIdentity {
         backend_id: STORE_BACKEND_ID.to_string(),
         store_format_version: SEGMENT_FORMAT_VERSION,
         vector_precision: "i8-sym-vec".to_string(),
+        vector_normalization: None,
     }
 }
 
@@ -69,6 +70,7 @@ pub fn readable_store_identities() -> [StoreIdentity; 2] {
             backend_id: STORE_BACKEND_ID.to_string(),
             store_format_version: SEGMENT_FORMAT_V3,
             vector_precision: ROT_I8I4_NAME.to_string(),
+            vector_normalization: None,
         },
     ]
 }
@@ -76,6 +78,14 @@ pub fn readable_store_identities() -> [StoreIdentity; 2] {
 /// The store an installation requires of an artifact that declares `declared`: that one
 /// when this build reads it, and otherwise the default, so the rejection names what differs.
 pub fn readable_store_for(declared: &StoreIdentity) -> StoreIdentity {
+    if declared.vector_normalization.as_deref() == Some("rot-head-source-norm-v1") {
+        let mut legacy = declared.clone();
+        legacy.vector_normalization = None;
+        if readable_store_identities().contains(&legacy) && legacy.vector_precision == "rot192-i8i4"
+        {
+            return declared.clone();
+        }
+    }
     readable_store_identities()
         .into_iter()
         .find(|readable| readable == declared)
@@ -1391,6 +1401,11 @@ mod tests {
         );
         assert_eq!(readable_store_for(&rotated), rotated);
         assert_eq!(readable_store_for(&anchor), anchor);
+        let mut source_norm = rotated.clone();
+        source_norm.vector_normalization = Some("rot-head-source-norm-v1".to_string());
+        assert_eq!(readable_store_for(&source_norm), source_norm);
+        source_norm.vector_normalization = Some("future".to_string());
+        assert_eq!(readable_store_for(&source_norm), anchor);
         let mixed = StoreIdentity {
             store_format_version: 3,
             ..anchor.clone()

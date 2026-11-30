@@ -78,7 +78,7 @@ pub struct WrittenSegment {
     pub segment_id: [u8; 16],
     pub spec: SegmentSpec,
     pub counts: PackageCounts,
-    /// Components the codec clipped, over every vector pushed as floats.
+    /// Components the codec clipped, over floats and explicitly counted encoded vectors.
     pub clipped_components: u64,
 }
 
@@ -814,6 +814,25 @@ impl VectorSink {
         Ok(())
     }
 
+    /// A pre-encoded vector with its real encoder clipping count, for G1 accounting.
+    /// The count is recorded only after a successful write; tail-only codecs use their
+    /// clippable tail width, never the input width.
+    pub fn push_encoded_counted(
+        &mut self,
+        encoded: &[u8],
+        scale: Option<f32>,
+        clipped: usize,
+    ) -> io::Result<()> {
+        if clipped > self.codec.clippable_components() {
+            return Err(invalid(
+                "clipped component count exceeds the codec's clippable width",
+            ));
+        }
+        self.push_encoded(encoded, scale)?;
+        self.clipped += clipped as u64;
+        Ok(())
+    }
+
     /// The next slot's vector, as floats: encoded here, clipped components counted.
     pub fn push_f32(&mut self, vector: &[f32]) -> io::Result<()> {
         if vector.len() != self.codec.dim() {
@@ -826,8 +845,7 @@ impl VectorSink {
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.resize(self.codec.bytes_per_vector(), 0);
         let encoded = self.codec.encode(vector, &mut scratch);
-        self.clipped += encoded.clipped as u64;
-        let pushed = self.push_encoded(&scratch, encoded.scale);
+        let pushed = self.push_encoded_counted(&scratch, encoded.scale, encoded.clipped);
         self.scratch = scratch;
         pushed
     }

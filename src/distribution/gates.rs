@@ -150,8 +150,12 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
         .map(serde_json::from_value)
         .transpose()
         .map_err(|error| malformed(format!("invalid vector encoding: {error}")))?;
-    if encoding.is_some() && segment.codec().id() != crate::semantic::oxv::codec::CODEC_I8_SYM_VEC {
-        return Err(malformed("vector encoding strategies require i8-sym-vec"));
+    crate::distribution::vector_encoding::validate_identity(&manifest.identity, encoding)
+        .map_err(malformed)?;
+    if let Some(encoding) = encoding {
+        encoding
+            .validate_codec(segment.codec())
+            .map_err(malformed)?;
     }
     let content = content_pass(
         &segment,
@@ -231,9 +235,13 @@ fn content_pass(
         };
         warehouse.vector(record, &mut original);
         let again = match encoding {
-            Some(encoding) => crate::semantic::oxv::codec::Encoded {
-                clipped: 0,
-                scale: Some(encoding.encode(&original, &mut encoded)),
+            Some(encoding) => match encoding.encode_with_codec(codec, &original, &mut encoded) {
+                Ok(encoded) => encoded,
+                Err(_) => {
+                    content.mismatched += 1;
+                    content.bad_scales += 1;
+                    continue;
+                }
             },
             None => codec.encode(&original, &mut encoded),
         };

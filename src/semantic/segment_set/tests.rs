@@ -73,6 +73,7 @@ fn identity() -> IndexVersion {
         backend_id: STORE_BACKEND_ID.to_string(),
         store_format_version: 2,
         vector_precision: "i8-sym-vec".to_string(),
+        vector_normalization: None,
     };
     identity
 }
