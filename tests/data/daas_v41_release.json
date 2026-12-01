@@ -1,0 +1,85 @@
+{
+  "format": "otzaria-vectors-release",
+  "formatVersion": 1,
+  "kind": "base",
+  "identity": {
+    "text": {
+      "line_text_version": 4,
+      "key_version": 1
+    },
+    "model": {
+      "family_id": "otzaria/Daas-P256-v1",
+      "tokenizer_checksum": "ad4573ad3076ecb58509d044a79578d05fa695f7ef32fcb287327e3586bff94b",
+      "embedding_dim": 256,
+      "pooling": "in-graph",
+      "max_tokens": 512,
+      "query_max_tokens": 128,
+      "embedding_text_version": 3,
+      "normalization_version": 4,
+      "chunking_identity": 5649720201833056504,
+      "query_packages": [
+        {
+          "checksum": "01fe459ce37d169522ac1d0eeee5f17b4e8c8fa199cf671607fa4730e58ba4a3",
+          "quantization": "int8"
+        },
+        {
+          "checksum": "42ef8fd6b4c75d5fae2831c7b685113809f660d33aba8be1326e0ed674864842",
+          "quantization": "fp32"
+        }
+      ]
+    },
+    "store": {
+      "backend_id": "otzaria-oxv",
+      "store_format_version": 3,
+      "vector_precision": "rot192-i8i4",
+      "vector_normalization": "rot-head-source-norm-v1"
+    }
+  },
+  "identityDigest": "bda2b58a580d1122ce519806aaf63b225ee907fc56fe4bb482321d7c71a898a8",
+  "codecParamsSha256": "a652cbd4b4f6a4360f56998ee86273a2ef37e184d558f5172fd3633d4d1489a5",
+  "fromLibraryVersion": 0,
+  "toLibraryVersion": 41,
+  "libraryReleaseTag": "v41-20261126162443",
+  "segmentId": "d5c58fcbd785f6df3c6df6cf373253a8",
+  "counts": {
+    "books": 8270,
+    "slots": 11892158,
+    "extras": 321404,
+    "foreign": 0,
+    "tombstones": 0
+  },
+  "segment": {
+    "sha256": "2941b48fdee04c9e34fee5f1832c2d85cae0d7114ce523ac7df3038892dcaa85",
+    "size": 3593182384
+  },
+  "packageDigest": "dcc59e28b0fbf18769be0deadc10398a40ce34f0d257d4ffa3ee16fdd8b46c49",
+  "provenance": {
+    "passage_package": {
+      "checksum": "42ef8fd6b4c75d5fae2831c7b685113809f660d33aba8be1326e0ed674864842",
+      "quantization": "fp32"
+    },
+    "worker": {
+      "backend": "seforim-gpu-worker 1.4",
+      "device": "AMD Radeon RX 9060 XT (rocm torch-mixed)"
+    }
+  },
+  "files": [],
+  "requires": {
+    "indexSchemaVersion": 5,
+    "keyVersion": 1,
+    "lineTextVersion": 4
+  },
+  "builtBy": {
+    "commit": "81b9fb7279cae0fab95381be122cd5730625c4c0",
+    "plugin": "c989e393a53f7fbe700ef9ffe6a721ca52fbae0a",
+    "repository": "Otzaria/SeforimLibrary",
+    "runId": "46454974471",
+    "sidecar": "521468663841022d1d44477364a4f055f91ff604",
+    "worker": "retained verified GPU shards, imported warehouse; no inference or re-import",
+    "workflow": "build-library-vectors"
+  },
+  "vectorEncoding": {
+    "algorithm": "rot-head-source-norm-v1"
+  },
+  "createdAt": "2026-11-26T19:55:13Z"
+}

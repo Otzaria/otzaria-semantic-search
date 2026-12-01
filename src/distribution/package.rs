@@ -415,6 +415,11 @@ impl IndexPackage {
             {
                 continue;
             }
+            if field == IdentityField::VectorNormalization
+                && manifest.identity.store.vector_normalization.is_none()
+            {
+                continue;
+            }
             canonical.push_str(&format!(
                 "{}={}\n",
                 field.path(),
