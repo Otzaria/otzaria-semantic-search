@@ -1373,7 +1373,7 @@ mod tests {
                     ..truthful.clone()
                 },
                 3,
-                "1, 2",
+                "1, 2, 4",
             ),
             (
                 // Only the configuration carries this one — the artifact carries the hash
