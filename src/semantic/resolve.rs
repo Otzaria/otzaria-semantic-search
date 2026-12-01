@@ -74,6 +74,13 @@ pub struct SlotRef {
     pub key: ChunkKey,
 }
 
+/// One eligible vector and its best live occurrence role inside the requested range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedSlot {
+    pub slot: SlotRef,
+    pub window: u8,
+}
+
 /// The most records one hit carries. A boilerplate line can occur thousands of times;
 /// lexical search still finds every one, and a semantic result needs a handful.
 pub const MAX_RECORDS_PER_HIT: usize = 32;
@@ -182,6 +189,33 @@ pub trait CandidateResolver: Send + Sync {
     /// same question could. Folded into the query cache's key, so a cached result never
     /// carries ids from before an index commit.
     fn generation(&self) -> u64;
+
+    /// An exclusive selection, before top-k; `None` uses the ordinary book scan.
+    /// A range-aware host must resolve roles from the same live lines it will return.
+    ///
+    /// `Some(vec![])` selects no vectors. Entries belong to `set_generation`; stale
+    /// slots are ignored. The cheapest permitted role of each key wins before top-k,
+    /// independently of the order or repetition of entries. Built-at records of a hit
+    /// remain hints: [`Self::resolve`] must return only the permitted live occurrences,
+    /// including those beyond the stored record limit or copied after the set was built.
+    /// Hosts without this capability reject active line ranges instead of scanning an
+    /// unrestricted set and filtering away its highest-ranked results afterwards.
+    fn selected_slots(
+        &self,
+        filters: Option<&SearchFilters>,
+        _set_generation: u64,
+        _cancel: &CancellationToken,
+    ) -> Result<Option<Vec<SelectedSlot>>, ResolveError> {
+        if filters
+            .and_then(|filters| filters.line_ranges.as_ref())
+            .is_some_and(|ranges| !ranges.is_empty())
+        {
+            return Err(ResolveError::Index {
+                reason: "the live resolver does not support line ranges".into(),
+            });
+        }
+        Ok(None)
+    }
 
     /// The books `filters` admits, by stable key; `None` when they admit every book.
     fn admissible_books(

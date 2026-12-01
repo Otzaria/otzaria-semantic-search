@@ -56,7 +56,7 @@ use crate::semantic::oxv::scan;
 use crate::semantic::oxv::scan::{
     DuplicateSlots, Link, ReverseLink, ScanPenalties, ScanRequest, ScanSegment, ScanSet,
 };
-use crate::semantic::resolve::{SlotRef, VectorHit};
+use crate::semantic::resolve::{SelectedSlot, SlotRef, VectorHit};
 use crate::semantic::versioning::{
     hex, IdentityField, IdentityMismatch, IndexVersion, VectorProvenance,
 };
@@ -411,6 +411,23 @@ impl SegmentSet {
             reverse_links: &self.reverse,
         };
         scan::scan_with_penalties(&set, &prepared, request, also, penalties, cancel)
+    }
+
+    pub(crate) fn scan_selected(
+        &self,
+        query: &[f32],
+        request: &ScanRequest<'_>,
+        selected: &[SelectedSlot],
+        penalties: ScanPenalties,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<VectorHit>, VectorStoreError> {
+        let prepared = PreparedQuery::new(query, self.codec())?;
+        let views = self.scan_views();
+        let set = ScanSet {
+            segments: &views,
+            reverse_links: &self.reverse,
+        };
+        scan::scan_selected(&set, &prepared, request, selected, penalties, cancel)
     }
 
     /// The same ordered hits as [`Self::scan`] for each query. Scanning the vectors

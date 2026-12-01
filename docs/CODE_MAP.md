@@ -203,7 +203,9 @@ otzaria-semantic-search/
   - כל התדרדרות נראית: `search_mode` הוא המצב שרץ, `fallback_reason` הוא הסיבה.
   - `search_cancellable(query, lexical, params, resolver, cancel)` — מחזיר `Cancelled` מכל
     מצב, ולעולם אינו מתדרדר ל-BM25: לתוצאות הלקסיקליות אין מי שממתין. `search()` הוא אותה
-    קריאה עם `NoResolver` וטוקן שאיש אינו מבטל. בצד `Official`: `admissible_books` →
+    קריאה עם `NoResolver` וטוקן שאיש אינו מבטל. בצד `Official`, `selected_slots` יכול
+    לבחור סלוטים ותפקידי הופעה מתוך הטווחים החיים לפני top-k; `Some([])` הוא בחירה
+    ריקה בלעדית. כשמוחזר `None`, נשמר המסלול הרגיל: `admissible_books` →
     תחת מסנן, `unreached` → סריקה בספרים האלה, ולצדה הווקטורים ש-`unreached` נקב בהם
     (`search_hits_with`) → checkpoint → `resolve` → `SemanticCandidate` שכל id, סעיף,
     `line_hash` ו-facet בו של האינדקס החי. resolver שנכשל הוא כשל סמנטי ככל כשל: החיפוש
@@ -502,6 +504,12 @@ otzaria-semantic-search/
     ו-`unreached(filters, set_generation, cancel)` — הווקטורים שסריקת הספרים המותרים אינה
     מגיעה אליהם אף שהשורות החיות שלהם מחזיקות את הטקסט (טקסט שעבר לספר מותר מאז שהסט
     נבנה). ברירת המחדל: אין.
+    `selected_slots(filters, set_generation, cancel)` — בחירה בלעדית לפי הטווחים
+    החיים של `SearchFilters.line_ranges`: זהות ספר מדויקת, התחלה כלולה וסוף לא כלול
+    במספור שורות מאפס. הטווחים מאוחדים ב־OR ומצטלבים עם יתר המסננים. תפקיד המופע
+    המותר קובע את הקנס לפני top-k, ואין שימוש בתפקיד זול יותר שמחוץ לטווח. ה־resolver
+    מחויב להחזיר רק מופעים מורשים חיים גם אם רמזי הבנייה מוגבלים או ישנים; מימוש ישן
+    שאינו תומך בטווחים מחזיר כשל מפורש. אין שינוי בפורמט הסט או באינדקס הרשמי.
     `NoResolver` — חיפוש בלי אינדקס חי מאחוריו; סט רשמי דרכו אינו תורם דבר, ואומר למה.
   - `LiveKeySource` — מה שדחיסה שואלת: איזה מפתח מחזיקה כל שורה חיה של ספר.
   - `ResolveError` — `Cancelled`, או `Index { reason }`.

@@ -34,7 +34,7 @@ use crate::semantic::oxv::codec::ROT_I8I4_NAME;
 use crate::semantic::oxv::format::{SEGMENT_FORMAT_V3, SEGMENT_FORMAT_VERSION};
 use crate::semantic::oxv::scan::{default_scan_threads, ScanPenalties, ScanRequest};
 use crate::semantic::recipe::{EmbeddingTextRecipe, TextNormalizationRecipe};
-use crate::semantic::resolve::{BookSet, SlotRef, VectorHit};
+use crate::semantic::resolve::{BookSet, SelectedSlot, SlotRef, VectorHit};
 use crate::semantic::segment_set::{self, SegmentSet, SetInfo, StoredSlot, STORE_BACKEND_ID};
 use crate::semantic::types::SemanticStatus;
 use crate::semantic::versioning::{
@@ -525,6 +525,28 @@ impl OfficialSemanticIndex {
                 window_penalty: penalties.window,
             },
             also,
+            penalties,
+            cancel,
+        )?)
+    }
+
+    pub(crate) fn search_selected_hits(
+        &self,
+        query_vector: &[f32],
+        top_k: usize,
+        selected: &[SelectedSlot],
+        penalties: ScanPenalties,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<VectorHit>, SemanticSearchError> {
+        Ok(self.set.scan_selected(
+            query_vector,
+            &ScanRequest {
+                top_k,
+                books: None,
+                threads: 1,
+                window_penalty: penalties.window,
+            },
+            selected,
             penalties,
             cancel,
         )?)
