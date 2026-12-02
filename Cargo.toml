@@ -49,6 +49,11 @@ harness = false
 # unoptimized, because a `harness = false` target is just a binary.
 test = false
 
+[[bench]]
+name = "daas_clean"
+harness = false
+test = false
+
 [dependencies]
 unicode-normalization = "0.1"
 thiserror = "2.0"
