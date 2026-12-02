@@ -89,6 +89,7 @@ fn identity() -> IndexVersion {
             backend_id: "zevc-persistent-v1".to_string(),
             store_format_version: 1,
             vector_precision: "f32".to_string(),
+            vector_normalization: None,
         },
     }
 }
