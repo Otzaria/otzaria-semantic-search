@@ -257,6 +257,7 @@ pub fn identity(config: &Config, codec: &Codec) -> IndexVersion {
             backend_id: STORE_BACKEND_ID.to_string(),
             store_format_version: if codec.name() == "rot192-i8i4" { 3 } else { 2 },
             vector_precision: codec.name().to_string(),
+            vector_normalization: None,
         },
     }
 }
