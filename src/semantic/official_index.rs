@@ -1239,6 +1239,30 @@ mod tests {
         assert_eq!(index.query_max_tokens(), 512);
     }
 
+    #[test]
+    fn daas_coordinator_token_counts_follow_the_raw_query_recipe() {
+        let dir = TempDir::new("daas_coordinator_token_counts");
+        let model_path = mock::write_stub_onnx_package(&dir.join("model"));
+        let mut model = family(vec![package(&model_path, "int8")], 3);
+        model.normalization_version = 4;
+        model.chunking_identity = ChunkerConfig {
+            embedding_text_version: 3,
+            normalization_version: 4,
+            ..Default::default()
+        }
+        .identity();
+        let vectors = dir.join("vectors");
+        install(&dir, "daas", &vectors, &model_path, &model, 30);
+        let mut index =
+            OfficialSemanticIndex::open(config(&vectors, &model_path, &model, "int8")).unwrap();
+        index.runtime = crate::distribution::testing::counting_runtime(&model_path, 512);
+        let texts = ["<\u{05b0}>", "<>", "<\u{05b0}>הלכה"];
+        let expected = index.query_token_counts(&texts).unwrap();
+        assert_eq!(expected.counts, vec![0, 4, 4]);
+        let coordinator = crate::hybrid::coordinator::HybridCoordinator::with_official_index(index);
+        assert_eq!(coordinator.query_token_counts(&texts).unwrap(), expected);
+    }
+
     /// Where this machine keeps the runtime is no part of what a set must agree with: the
     /// same set opens, under the same identity, whatever the deployment says.
     #[test]

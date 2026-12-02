@@ -69,6 +69,12 @@ jobs:
       - name: Cargo Check (default features)
         run: cargo check --all-targets
 
+      # The experiment is a separate crate/lockfile; root --all-targets cannot
+      # catch API or dependency changes that break it. Compile only, on Linux.
+      - name: Check ANN experiment compatibility
+        if: runner.os == 'Linux'
+        run: cargo check --locked --manifest-path experiments/ann/Cargo.toml --all-targets
+
       - name: Clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
 

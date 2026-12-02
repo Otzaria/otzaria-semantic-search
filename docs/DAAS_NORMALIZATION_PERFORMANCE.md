@@ -57,3 +57,23 @@ scales with input size. Constant-factor differences on other inputs vary between
 runs under concurrent work; rerun `-- --ordinary-only` to compare those cheaply.
 These measurements establish the removed quadratic slope, not a universal speedup
 for every input.
+
+## Query-path compatibility
+
+The coordinator passes raw queries to normalization 4. Its legacy Hebrew
+pre-cleaner still supplies ranking features and recipes 1/2, but must not run
+before Daas: `<\u05b0>הלכה` must lose the tag, rather than become the literal
+`<>הלכה`. Search, split search, query embedding and token counts use the same
+choice. The recipe and query prefix are applied exactly once, including when
+NFKC itself introduces angle brackets after the HTML pass.
+
+Daas embedding cache entries use the raw query. Repeating an identical query
+reuses its vector; different raw strings that clean to the same model input may
+occupy separate entries within the existing capacity. Legacy keys are unchanged.
+The query model/recipe is fixed for a coordinator's lifetime; reloading vectors
+does not replace it. Result-cache keys remain based on the raw query and vector
+generation. Cancelled searches still publish neither embeddings nor results.
+
+The separate ANN crate needs its own legacy identity initializer and lockfile
+update. The main CI now compiles it with `--locked` on Linux, without running the
+observational ANN benchmark matrix for unrelated source changes.
