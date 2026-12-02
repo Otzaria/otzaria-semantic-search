@@ -1,5 +1,5 @@
 //! Published Daas cleaning, deliberately distinct from BEREL normalization version 3.
-//! Frozen Python reference: re.sub(r"<[^>]+>", " ", text), NFKC,
+//! Frozen Python reference: `re.sub(r"<[^>]+>", " ", text)`, NFKC,
 //! remove U+0591..U+05C7 inclusive, Python whitespace collapse, then quote replacement.
 //! HTML entities are not unescaped; the maqaf is deleted, not replaced with a space.
 use unicode_normalization::UnicodeNormalization;
