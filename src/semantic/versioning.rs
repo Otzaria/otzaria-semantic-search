@@ -212,6 +212,9 @@ pub struct StoreIdentity {
     /// Precision the vectors are stored at (`"f32"`, `"f16"`, `"int8"`). The chosen
     /// value is S1's measurement; carrying it is not.
     pub vector_precision: String,
+    /// Optional versioned build-side norm policy. Absent preserves legacy identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_normalization: Option<String>,
 }
 
 /// One comparable identity field, named as it appears in the artifact metadata.
@@ -248,6 +251,7 @@ pub enum IdentityField {
     StoreBackendId,
     StoreFormatVersion,
     VectorPrecision,
+    VectorNormalization,
 }
 
 /// The three things that must agree independently.
@@ -260,7 +264,7 @@ pub enum IdentityGroup {
 
 impl IdentityField {
     /// Every comparable field, in the order rejections report them.
-    pub const ALL: [IdentityField; 15] = [
+    pub const ALL: [IdentityField; 16] = [
         Self::LineTextVersion,
         Self::KeyVersion,
         Self::FamilyId,
@@ -276,6 +280,7 @@ impl IdentityField {
         Self::StoreBackendId,
         Self::StoreFormatVersion,
         Self::VectorPrecision,
+        Self::VectorNormalization,
     ];
 
     pub fn group(self) -> IdentityGroup {
@@ -291,9 +296,10 @@ impl IdentityField {
             | Self::NormalizationVersion
             | Self::ChunkingIdentity
             | Self::QueryPackages => IdentityGroup::Model,
-            Self::StoreBackendId | Self::StoreFormatVersion | Self::VectorPrecision => {
-                IdentityGroup::Store
-            }
+            Self::StoreBackendId
+            | Self::StoreFormatVersion
+            | Self::VectorPrecision
+            | Self::VectorNormalization => IdentityGroup::Store,
         }
     }
 
@@ -316,6 +322,7 @@ impl IdentityField {
             Self::StoreBackendId => "store.backend_id",
             Self::StoreFormatVersion => "store.store_format_version",
             Self::VectorPrecision => "store.vector_precision",
+            Self::VectorNormalization => "store.vector_normalization",
         }
     }
 }
@@ -397,6 +404,7 @@ impl IndexVersion {
             F::StoreBackendId => self.store.backend_id.clone(),
             F::StoreFormatVersion => self.store.store_format_version.to_string(),
             F::VectorPrecision => self.store.vector_precision.clone(),
+            F::VectorNormalization => self.store.vector_normalization.clone().unwrap_or_default(),
         }
     }
 
@@ -465,6 +473,11 @@ impl IndexVersion {
         hasher.update(b"otzaria-vector-identity-v1\n");
         for field in IdentityField::ALL {
             if field == IdentityField::QueryMaxTokens && self.model.query_max_tokens.is_none() {
+                continue;
+            }
+            if field == IdentityField::VectorNormalization
+                && self.store.vector_normalization.is_none()
+            {
                 continue;
             }
             hasher.update(field.path().as_bytes());
@@ -566,6 +579,16 @@ impl IndexVersion {
             self.store.store_format_version.into(),
         )?;
         require_text(F::VectorPrecision, &self.store.vector_precision)?;
+        if let Some(policy) = &self.store.vector_normalization {
+            require_text(F::VectorNormalization, policy)?;
+            if policy != "rot-head-source-norm-v1" || self.store.vector_precision != "rot192-i8i4" {
+                return Err(ArtifactError::IncompleteIdentity {
+                    field: F::VectorNormalization,
+                    reason: "requires implemented rot-head-source-norm-v1 with rot192-i8i4"
+                        .to_string(),
+                });
+            }
+        }
 
         Ok(())
     }
@@ -682,6 +705,7 @@ pub(crate) fn test_identity() -> IndexVersion {
             backend_id: "otzaria-oxv".to_string(),
             store_format_version: 2,
             vector_precision: "i8-sym-vec".to_string(),
+            vector_normalization: None,
         },
     }
 }
@@ -775,6 +799,9 @@ mod tests {
                 v.store.backend_id = "mmap-flat-v1".to_string()
             }),
             (F::StoreFormatVersion, |v| v.store.store_format_version = 3),
+            (F::VectorNormalization, |v| {
+                v.store.vector_normalization = Some("rot-head-source-norm-v1".to_string());
+            }),
             (F::VectorPrecision, |v| {
                 v.store.vector_precision = "int8".to_string()
             }),
@@ -1046,6 +1073,8 @@ mod tests {
     fn serialized_field_paths() -> Vec<String> {
         let mut identity = sample_identity();
         identity.model.query_max_tokens = Some(128);
+        identity.store.vector_normalization = Some("rot-head-source-norm-v1".to_string());
+        identity.store.vector_precision = "rot192-i8i4".to_string();
         let value = serde_json::to_value(identity).unwrap();
         let mut paths = Vec::new();
         for (group, fields) in value.as_object().expect("the identity is a JSON object") {
@@ -1087,6 +1116,8 @@ mod tests {
 
             let mut identity = sample_identity();
             identity.model.query_max_tokens = Some(128);
+            identity.store.vector_normalization = Some("rot-head-source-norm-v1".to_string());
+            identity.store.vector_precision = "rot192-i8i4".to_string();
             let mut document = serde_json::to_value(identity).unwrap();
             let slot = &mut document[group][field];
             *slot = match slot {
@@ -1202,5 +1233,60 @@ mod tests {
                 ..
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod vector_policy_identity_tests {
+    use super::*;
+    #[test]
+    fn legacy_digest_is_unchanged_and_source_policy_is_complete_and_compared() {
+        let legacy = test_identity();
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("vector_normalization"));
+        assert_eq!(
+            legacy.identity_digest_hex(),
+            "7eaaa0554112cbcb5ada13948ed536044ff9c49443a020b015085d0ac1a18e60"
+        );
+        let mut identity = legacy.clone();
+        identity.store.vector_precision = "rot192-i8i4".to_string();
+        let plain = identity.clone();
+        identity.store.vector_normalization = Some("rot-head-source-norm-v1".to_string());
+        identity.validate_complete().unwrap();
+        assert_ne!(identity.identity_digest(), plain.identity_digest());
+        assert!(identity
+            .verify_matches(&plain)
+            .unwrap_err()
+            .to_string()
+            .contains("store.vector_normalization"));
+        assert_eq!(
+            serde_json::from_str::<IndexVersion>(&serde_json::to_string(&identity).unwrap())
+                .unwrap(),
+            identity
+        );
+        identity.store.vector_normalization = Some("future".to_string());
+        assert!(identity.validate_complete().is_err());
+    }
+}
+
+#[cfg(test)]
+mod published_daas_contract {
+    #[test]
+    fn production_v41_identity_is_preserved_and_readable() {
+        let release: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/data/daas_v41_release.json")).unwrap();
+        let identity: super::IndexVersion =
+            serde_json::from_value(release["identity"].clone()).unwrap();
+        identity.validate_complete().unwrap();
+        assert_eq!(
+            identity.identity_digest_hex(),
+            release["identityDigest"].as_str().unwrap()
+        );
+        assert_eq!(identity.model.normalization_version, 4);
+        assert_eq!(
+            super::super::official_index::readable_store_for(&identity.store),
+            identity.store
+        );
     }
 }

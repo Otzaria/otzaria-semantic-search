@@ -90,6 +90,9 @@ pub struct ReleaseManifest {
     /// Which build produced it, for people.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_by: Option<serde_json::Value>,
+    /// Optional build strategy, replayed by G8; not needed to decode the segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_encoding: Option<serde_json::Value>,
     pub created_at: String,
 }
 
@@ -142,6 +145,7 @@ impl ReleaseManifest {
             files: Vec::new(),
             requires: None,
             built_by: None,
+            vector_encoding: None,
             created_at,
         };
         manifest.package_digest = manifest.package().digest();

@@ -104,6 +104,7 @@ fn identity() -> IndexVersion {
             backend_id: STORE_BACKEND_ID.to_string(),
             store_format_version: 2,
             vector_precision: codec_spec().name().to_string(),
+            vector_normalization: None,
         },
     }
 }

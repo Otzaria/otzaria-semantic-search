@@ -183,7 +183,27 @@ impl From<OfficialSemanticIndex> for SemanticSide {
     }
 }
 
+// Daas removes HTML before marks and NFKC. Legacy pre-cleaning can turn a
+// removable tag into the literal `<>`, so recipe 4 must see the raw query once.
+// Keep legacy inputs unchanged. The same selected input keys the embedding
+// cache; the side's model/recipe are fixed for this coordinator's lifetime.
+fn coordinator_query<'a>(normalization: u32, raw: &'a str, legacy: &'a str) -> &'a str {
+    if normalization == 4 {
+        raw
+    } else {
+        legacy
+    }
+}
+
 impl SemanticSide {
+    fn coordinator_query<'a>(&self, raw: &'a str, legacy: &'a str) -> &'a str {
+        let normalization = match self {
+            Self::SelfBuilt(engine) => engine.config().chunking.normalization_version,
+            Self::Official(index) => index.identity().model.normalization_version,
+        };
+        coordinator_query(normalization, raw, legacy)
+    }
+
     fn embed_query(&self, query: &str) -> Result<Vec<f32>, SemanticSearchError> {
         match self {
             Self::SelfBuilt(engine) => engine.embed_query(query),
@@ -535,6 +555,7 @@ struct SearchSetup {
     requested: SearchMode,
     ranking_profile: RankingProfile,
     normalized_query: String,
+    raw_query: String,
     query_features: QueryFeatures,
     requested_alpha: f32,
     telemetry_per_query: bool,
@@ -548,7 +569,7 @@ pub struct PreparedSemantic {
     setup: SearchSetup,
     /// The main query's candidates, then the foundational-books query's that it lacked.
     semantic: SemanticOutcome,
-    fresh_embedding: Option<Vec<f32>>,
+    fresh_embedding: Option<(String, Vec<f32>)>,
     top_k: u32,
     semantic_hits: u32,
     foundational_hits: u32,
@@ -807,18 +828,15 @@ impl HybridCoordinator {
     ) -> Result<Vec<f32>, SemanticSearchError> {
         cancel.checkpoint()?;
         let normalized_query = self.normalizer.normalize(query);
-        if let Some(vector) = self.embedding_cache.get(&normalized_query) {
+        let semantic_guard = self.semantic.read().unwrap_or_else(|e| e.into_inner());
+        let side = semantic_guard.as_ref().ok_or_else(no_semantic_index)?;
+        let embedding_query = side.coordinator_query(query, &normalized_query);
+        if let Some(vector) = self.embedding_cache.get(embedding_query) {
             return Ok(vector);
         }
-        let semantic_guard = self.semantic.read().unwrap_or_else(|e| e.into_inner());
-        let vector = semantic_guard
-            .as_ref()
-            .ok_or_else(no_semantic_index)?
-            .embed_query(&normalized_query)?;
-        drop(semantic_guard);
+        let vector = side.embed_query(embedding_query)?;
         cancel.checkpoint()?;
-        self.embedding_cache
-            .insert(&normalized_query, vector.clone());
+        self.embedding_cache.insert(embedding_query, vector.clone());
         Ok(vector)
     }
 
@@ -860,9 +878,15 @@ impl HybridCoordinator {
             .iter()
             .map(|text| self.normalizer.normalize(text))
             .collect();
-        let normalized: Vec<&str> = normalized.iter().map(String::as_str).collect();
         self.with_official("query_token_counts", |index| {
-            index.query_token_counts(&normalized)
+            let inputs: Vec<&str> = texts
+                .iter()
+                .zip(&normalized)
+                .map(|(raw, legacy)| {
+                    coordinator_query(index.identity().model.normalization_version, raw, legacy)
+                })
+                .collect();
+            index.query_token_counts(&inputs)
         })
     }
 
@@ -1026,6 +1050,7 @@ impl HybridCoordinator {
             telemetry_per_query: flags.telemetry_per_query.unwrap_or(true),
             ranking_profile,
             normalized_query,
+            raw_query: query.to_string(),
             query_features,
             requested_alpha,
             telemetry,
@@ -1060,23 +1085,26 @@ impl HybridCoordinator {
             match side {
                 None => SemanticOutcome::failed("no semantic index is configured".to_string()),
                 Some(side) => {
+                    let embedding_query =
+                        side.coordinator_query(&setup.raw_query, &setup.normalized_query);
                     let query_vector = if let Some(vector) = params.query_vector.as_deref() {
                         side.prepare_supplied_vector(vector)
                     } else {
                         let cache_enabled = setup.ranking_profile.embedding_cache_enabled;
                         let cached_vector = cache_enabled
-                            .then(|| self.embedding_cache.get(&setup.normalized_query))
+                            .then(|| self.embedding_cache.get(embedding_query))
                             .flatten();
                         if let Some(vector) = cached_vector {
                             Ok(Cow::Owned(vector))
                         } else {
                             let embedding_start = std::time::Instant::now();
-                            let result = side.embed_query(&setup.normalized_query);
+                            let result = side.embed_query(embedding_query);
                             setup.telemetry.embedding_latency_ms =
                                 Some(embedding_start.elapsed().as_millis() as u64);
                             if cache_enabled {
                                 if let Ok(vector) = &result {
-                                    fresh_embedding = Some(vector.clone());
+                                    fresh_embedding =
+                                        Some((embedding_query.to_string(), vector.clone()));
                                 }
                             }
                             result.map(Cow::Owned)
@@ -1166,7 +1194,8 @@ impl HybridCoordinator {
             started: start_time,
             requested,
             ranking_profile,
-            normalized_query,
+            normalized_query: _,
+            raw_query: _,
             query_features,
             requested_alpha,
             telemetry_per_query,
@@ -1305,8 +1334,8 @@ impl HybridCoordinator {
             self.telemetry.record_search(&telemetry_record);
         }
 
-        if let Some(vector) = fresh_embedding {
-            self.embedding_cache.insert(&normalized_query, vector);
+        if let Some((query, vector)) = fresh_embedding {
+            self.embedding_cache.insert(&query, vector);
         }
 
         Ok((final_result, telemetry_record))
@@ -2064,6 +2093,13 @@ mod tests {
 
     /// A coordinator over an empty but working semantic engine.
     fn semantic_coordinator(dir: &TempDir) -> HybridCoordinator {
+        semantic_coordinator_with_chunking(dir, Default::default())
+    }
+
+    fn semantic_coordinator_with_chunking(
+        dir: &TempDir,
+        chunking: crate::semantic::chunker::ChunkerConfig,
+    ) -> HybridCoordinator {
         let model_path = mock::write_stub_onnx_package(&dir.path().join("model"));
         let root = dir.path().join("semantic");
 
@@ -2071,6 +2107,7 @@ mod tests {
             root_dir: root.clone(),
             model_path,
             embedding_dim: 64,
+            chunking,
             store: VectorStoreConfig {
                 db_path: root.join("vectors"),
                 embedding_dim: 64,
@@ -4687,6 +4724,152 @@ mod tests {
             HybridCoordinator::new(None).embed_passages(&texts, &cancel),
             Err(SemanticSearchError::Config(_))
         ));
+    }
+
+    fn expected_query_vector(input: &str) -> Vec<f32> {
+        let mut vector = mock::hash_embedding(input, 64);
+        crate::semantic::embedding::normalize_validated(&mut vector, 64).unwrap();
+        vector
+    }
+
+    fn recipe_coordinator(dir: &TempDir, normalization_version: u32) -> HybridCoordinator {
+        let coordinator = semantic_coordinator_with_chunking(
+            dir,
+            crate::semantic::chunker::ChunkerConfig {
+                embedding_text_version: 3,
+                normalization_version,
+                ..Default::default()
+            },
+        );
+        coordinator
+            .semantic
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .builder("test")
+            .unwrap()
+            .load_model()
+            .unwrap();
+        coordinator
+    }
+
+    #[test]
+    fn daas_queries_preserve_raw_input_and_separate_embedding_cache_entries() {
+        let raw = "<\u{05b0}>הלכה";
+        let literal = "<>הלכה";
+        let expected = expected_query_vector("query: הלכה");
+        let literal_expected = expected_query_vector("query: <>הלכה");
+        assert_ne!(expected, literal_expected);
+        for queries in [[raw, literal], [literal, raw]] {
+            let dir = TempDir::new("daas_raw_queries");
+            let coordinator = recipe_coordinator(&dir, 4);
+            let cancel = CancellationToken::new();
+            let vectors = coordinator.embed_queries(&queries, &cancel).unwrap();
+            for (query, vector) in queries.into_iter().zip(vectors) {
+                assert_eq!(
+                    vector,
+                    if query == raw {
+                        &expected
+                    } else {
+                        &literal_expected
+                    }
+                    .clone()
+                );
+            }
+            assert_eq!(coordinator.embedding_cache_stats().size, 2);
+            assert_eq!(
+                coordinator.embed_query_cached(raw, &cancel).unwrap(),
+                expected
+            );
+            assert_eq!(coordinator.embedding_cache_stats().hits, 1);
+
+            // NFKC introduces angle brackets after the HTML pass. Cleaning twice
+            // would wrongly remove them before the model sees its query.
+            assert_eq!(
+                coordinator
+                    .embed_query_cached("﹤b﹥הלכה﹤/b﹥", &cancel)
+                    .unwrap(),
+                expected_query_vector("query: <b>הלכה</b>")
+            );
+        }
+    }
+
+    #[test]
+    fn daas_search_and_split_search_share_the_embedding_api_cache() {
+        let raw = "<\u{05b0}>הלכה";
+        let literal = "<>הלכה";
+        let cancel = CancellationToken::new();
+        let params = HybridSearchParams {
+            force_mode: Some(SearchMode::SemanticOnly),
+            ..Default::default()
+        };
+        for split in [false, true] {
+            let dir = TempDir::new("daas_search_cache");
+            let coordinator = recipe_coordinator(&dir, 4);
+            coordinator.index_books(&[mock_book()]).unwrap().unwrap();
+            for query in [raw, literal] {
+                if split {
+                    let prepared = coordinator
+                        .prepare_semantic(query, &params, &NoResolver, &cancel)
+                        .unwrap();
+                    coordinator
+                        .fuse_prepared(Vec::new(), prepared, &params, &cancel)
+                        .unwrap();
+                } else {
+                    coordinator.search(query, Vec::new(), &params).unwrap();
+                }
+                let before = coordinator.embedding_cache_stats();
+                assert_eq!(
+                    coordinator.embed_query_cached(query, &cancel).unwrap(),
+                    expected_query_vector(if query == raw {
+                        "query: הלכה"
+                    } else {
+                        "query: <>הלכה"
+                    })
+                );
+                assert_eq!(coordinator.embedding_cache_stats().misses, before.misses);
+                assert_eq!(coordinator.embedding_cache_stats().hits, before.hits + 1);
+            }
+            assert_eq!(coordinator.embedding_cache_stats().size, 2);
+
+            // A fresh coordinator checks the reverse direction, API -> search.
+            let dir = TempDir::new("daas_api_cache");
+            let coordinator = recipe_coordinator(&dir, 4);
+            coordinator.embed_query_cached(raw, &cancel).unwrap();
+            let before = coordinator.embedding_cache_stats();
+            let prepared = coordinator
+                .prepare_semantic(raw, &params, &NoResolver, &cancel)
+                .unwrap();
+            coordinator
+                .fuse_prepared(Vec::new(), prepared, &params, &cancel)
+                .unwrap();
+            assert_eq!(coordinator.embedding_cache_stats().misses, before.misses);
+            assert_eq!(coordinator.embedding_cache_stats().hits, before.hits + 1);
+        }
+    }
+
+    #[test]
+    fn legacy_query_recipes_keep_their_coordinator_precleaning() {
+        use crate::semantic::recipe::{query_input, EmbeddingTextRecipe, TextNormalizationRecipe};
+        let query = "<\u{05b0}>הֲלָכָה ר׳ ש״ס";
+        let normalizer = crate::hybrid::hebrew_normalizer::HebrewNormalizer::new();
+        for normalization in [1, 2] {
+            let dir = TempDir::new("legacy_query_recipe");
+            let coordinator = recipe_coordinator(&dir, normalization);
+            let old_input = query_input(
+                EmbeddingTextRecipe::from_version(3).unwrap(),
+                TextNormalizationRecipe::from_version(normalization).unwrap(),
+                &normalizer.normalize(query),
+            )
+            .unwrap();
+            assert_eq!(
+                coordinator
+                    .embed_query_cached(query, &CancellationToken::new())
+                    .unwrap(),
+                expected_query_vector(&old_input)
+            );
+        }
     }
 
     /// The host runs the lexical phase on another thread while it prepares the semantic one.

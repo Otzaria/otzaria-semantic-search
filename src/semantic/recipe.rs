@@ -199,6 +199,8 @@ pub enum TextNormalizationRecipe {
     AsSuppliedByCorpus,
     /// Exact pardes-clean-1, before role prefixes on both sides.
     PardesClean1,
+    /// Published Daas NFKC/marks/quotes cleaner; version3 stays reserved.
+    DaasClean1,
 }
 
 impl TextNormalizationRecipe {
@@ -210,6 +212,7 @@ impl TextNormalizationRecipe {
         match self {
             Self::AsSuppliedByCorpus => std::borrow::Cow::Borrowed(text),
             Self::PardesClean1 => std::borrow::Cow::Owned(super::pardes_clean::clean(text)),
+            Self::DaasClean1 => std::borrow::Cow::Owned(super::daas_clean::clean(text)),
         }
     }
 }
@@ -272,6 +275,7 @@ recipe_versions!(EmbeddingTextRecipe, "embedding_text_version", {
 recipe_versions!(TextNormalizationRecipe, "normalization_version", {
     AsSuppliedByCorpus => 1,
     PardesClean1 => 2,
+    DaasClean1 => 4,
 });
 
 /// The three versions resolved together, once, before any of them is acted on.
@@ -372,7 +376,7 @@ mod tests {
                 "normalization_version",
                 TextNormalizationRecipe::from_version(3).unwrap_err(),
                 3,
-                "1, 2",
+                "1, 2, 4",
             ),
         ] {
             match error {

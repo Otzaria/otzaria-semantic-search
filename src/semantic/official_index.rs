@@ -57,6 +57,7 @@ pub fn readable_store_identity() -> StoreIdentity {
         backend_id: STORE_BACKEND_ID.to_string(),
         store_format_version: SEGMENT_FORMAT_VERSION,
         vector_precision: "i8-sym-vec".to_string(),
+        vector_normalization: None,
     }
 }
 
@@ -69,6 +70,7 @@ pub fn readable_store_identities() -> [StoreIdentity; 2] {
             backend_id: STORE_BACKEND_ID.to_string(),
             store_format_version: SEGMENT_FORMAT_V3,
             vector_precision: ROT_I8I4_NAME.to_string(),
+            vector_normalization: None,
         },
     ]
 }
@@ -76,6 +78,14 @@ pub fn readable_store_identities() -> [StoreIdentity; 2] {
 /// The store an installation requires of an artifact that declares `declared`: that one
 /// when this build reads it, and otherwise the default, so the rejection names what differs.
 pub fn readable_store_for(declared: &StoreIdentity) -> StoreIdentity {
+    if declared.vector_normalization.as_deref() == Some("rot-head-source-norm-v1") {
+        let mut legacy = declared.clone();
+        legacy.vector_normalization = None;
+        if readable_store_identities().contains(&legacy) && legacy.vector_precision == "rot192-i8i4"
+        {
+            return declared.clone();
+        }
+    }
     readable_store_identities()
         .into_iter()
         .find(|readable| readable == declared)
@@ -1229,6 +1239,30 @@ mod tests {
         assert_eq!(index.query_max_tokens(), 512);
     }
 
+    #[test]
+    fn daas_coordinator_token_counts_follow_the_raw_query_recipe() {
+        let dir = TempDir::new("daas_coordinator_token_counts");
+        let model_path = mock::write_stub_onnx_package(&dir.join("model"));
+        let mut model = family(vec![package(&model_path, "int8")], 3);
+        model.normalization_version = 4;
+        model.chunking_identity = ChunkerConfig {
+            embedding_text_version: 3,
+            normalization_version: 4,
+            ..Default::default()
+        }
+        .identity();
+        let vectors = dir.join("vectors");
+        install(&dir, "daas", &vectors, &model_path, &model, 30);
+        let mut index =
+            OfficialSemanticIndex::open(config(&vectors, &model_path, &model, "int8")).unwrap();
+        index.runtime = crate::distribution::testing::counting_runtime(&model_path, 512);
+        let texts = ["<\u{05b0}>", "<>", "<\u{05b0}>הלכה"];
+        let expected = index.query_token_counts(&texts).unwrap();
+        assert_eq!(expected.counts, vec![0, 4, 4]);
+        let coordinator = crate::hybrid::coordinator::HybridCoordinator::with_official_index(index);
+        assert_eq!(coordinator.query_token_counts(&texts).unwrap(), expected);
+    }
+
     /// Where this machine keeps the runtime is no part of what a set must agree with: the
     /// same set opens, under the same identity, whatever the deployment says.
     #[test]
@@ -1417,6 +1451,11 @@ mod tests {
         );
         assert_eq!(readable_store_for(&rotated), rotated);
         assert_eq!(readable_store_for(&anchor), anchor);
+        let mut source_norm = rotated.clone();
+        source_norm.vector_normalization = Some("rot-head-source-norm-v1".to_string());
+        assert_eq!(readable_store_for(&source_norm), source_norm);
+        source_norm.vector_normalization = Some("future".to_string());
+        assert_eq!(readable_store_for(&source_norm), anchor);
         let mixed = StoreIdentity {
             store_format_version: 3,
             ..anchor.clone()
