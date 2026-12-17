@@ -35,8 +35,8 @@
 //! top 50's pairs on the other side of 0.55.
 //!
 //! **Every kernel computes the same integer.** Integer addition is associative, so the
-//! scalar loop, AVX2's `madd` and NEON's `mlal` reach the same `acc` whatever order they add
-//! in, on every CPU — and wrapping, should the bound ever be wrong, wraps them all alike.
+//! scalar loop — which the compiler vectorizes, to NEON's `smlal` on aarch64 — and AVX2's
+//! `madd` reach the same `acc` whatever order they add in, on every CPU — and wrapping, should the bound ever be wrong, wraps them all alike.
 //! That is what makes a scan's ranking, and its goldens, portable. The tests hold each SIMD
 //! kernel to the scalar one on random and extreme inputs.
 //!
@@ -249,76 +249,27 @@ fn dot_avx2_detected(q: &[i16], v: &[u8]) -> i32 {
     unsafe { dot_avx2(q, v) }
 }
 
-/// NEON: sixteen components a step, widened to 16 bits and multiply-accumulated into four
-/// 32-bit lanes twice over by `smlal`/`smlal2`.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-fn dot_neon(q: &[i16], v: &[u8]) -> i32 {
-    use std::arch::aarch64::{
-        vaddq_s32, vaddvq_s32, vdupq_n_s32, vget_low_s16, vget_low_s8, vld1q_s16, vld1q_s8,
-        vmlal_high_s16, vmlal_s16, vmovl_high_s8, vmovl_s8,
-    };
-    let n = q.len().min(v.len());
-    let steps = n / 16;
-    let (mut low, mut high) = (vdupq_n_s32(0), vdupq_n_s32(0));
-    for step in 0..steps {
-        let at = step * 16;
-        // SAFETY: `at + 16 <= n`, which both slices are at least as long as: 16 bytes of
-        // `v` and twice 8 lanes of `q`.
-        let (bytes, q0, q1) = unsafe {
-            (
-                vld1q_s8(v.as_ptr().add(at).cast::<i8>()),
-                vld1q_s16(q.as_ptr().add(at)),
-                vld1q_s16(q.as_ptr().add(at + 8)),
-            )
-        };
-        let v0 = vmovl_s8(vget_low_s8(bytes));
-        let v1 = vmovl_high_s8(bytes);
-        low = vmlal_s16(low, vget_low_s16(q0), vget_low_s16(v0));
-        high = vmlal_high_s16(high, q0, v0);
-        low = vmlal_s16(low, vget_low_s16(q1), vget_low_s16(v1));
-        high = vmlal_high_s16(high, q1, v1);
-    }
-    let mut total = vaddvq_s32(vaddq_s32(low, high));
-    for at in steps * 16..n {
-        total = total.wrapping_add(i32::from(q[at]) * i32::from(v[at] as i8));
-    }
-    total
-}
-
-/// The entry [`select`] returns on aarch64.
-#[cfg(target_arch = "aarch64")]
-fn dot_neon_baseline(q: &[i16], v: &[u8]) -> i32 {
-    // SAFETY: NEON is part of the aarch64 baseline — every aarch64 CPU, and every aarch64
-    // target Rust builds for, has it — so the feature `dot_neon` asks for is always there.
-    unsafe { dot_neon(q, v) }
-}
-
-/// The fastest kernel this CPU has, and its name. AVX2 is detected at run time; NEON is
-/// part of every aarch64 CPU; everything else gets the scalar kernel, which the compiler
-/// vectorizes for the baseline it targets (SSE2 on x86-64).
+/// The fastest kernel this CPU has, and its name. AVX2 is detected at run time; everything
+/// else gets the scalar kernel, which the compiler vectorizes for the baseline it targets:
+/// SSE2 on x86-64, NEON on aarch64. On aarch64 that beat hand-written NEON, which chained
+/// its multiply-accumulates through two accumulators, so there is none.
 pub(crate) fn select() -> (DotKernel, &'static str) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         return (dot_avx2_detected, "avx2");
     }
-    #[cfg(target_arch = "aarch64")]
-    return (dot_neon_baseline, "neon");
-    #[allow(unreachable_code)]
     (dot_scalar, "scalar")
 }
 
 /// Every kernel this CPU can run, for the tests that hold them to the scalar one.
 #[cfg(test)]
 pub(crate) fn available() -> Vec<(DotKernel, &'static str)> {
-    let mut kernels: Vec<(DotKernel, &'static str)> = vec![(dot_scalar, "scalar")];
+    let scalar: (DotKernel, &'static str) = (dot_scalar, "scalar");
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
-        kernels.push((dot_avx2_detected, "avx2"));
+        return vec![scalar, (dot_avx2_detected, "avx2")];
     }
-    #[cfg(target_arch = "aarch64")]
-    kernels.push((dot_neon_baseline, "neon"));
-    kernels
+    vec![scalar]
 }
 
 /// The reference 4-bit kernel.
@@ -387,85 +338,24 @@ fn nibbles_avx2_detected(lo: &[i16], hi: &[i16], packed: &[u8]) -> i32 {
     unsafe { nibbles_avx2(lo, hi, packed) }
 }
 
-/// NEON: sixteen bytes a step, widened to 16 bits, split into their nibbles and
-/// multiply-accumulated into four 32-bit lanes by `smlal`/`smlal2`.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-fn nibbles_neon(lo: &[i16], hi: &[i16], packed: &[u8]) -> i32 {
-    use std::arch::aarch64::{
-        vaddq_s32, vaddvq_s32, vandq_u16, vdupq_n_s32, vdupq_n_u16, vget_low_s16, vget_low_u8,
-        vld1q_s16, vld1q_u8, vmlal_high_s16, vmlal_s16, vmovl_high_u8, vmovl_u8,
-        vreinterpretq_s16_u16, vshrq_n_u16,
-    };
-    let n = lo.len().min(hi.len()).min(packed.len());
-    let steps = n / 16;
-    let mask = vdupq_n_u16(0x0F);
-    let (mut low_acc, mut high_acc) = (vdupq_n_s32(0), vdupq_n_s32(0));
-    for step in 0..steps {
-        let at = step * 16;
-        // SAFETY: `at + 16 <= n`, which all three slices are at least as long as.
-        let (bytes, lo0, lo1, hi0, hi1) = unsafe {
-            (
-                vld1q_u8(packed.as_ptr().add(at)),
-                vld1q_s16(lo.as_ptr().add(at)),
-                vld1q_s16(lo.as_ptr().add(at + 8)),
-                vld1q_s16(hi.as_ptr().add(at)),
-                vld1q_s16(hi.as_ptr().add(at + 8)),
-            )
-        };
-        let (w0, w1) = (vmovl_u8(vget_low_u8(bytes)), vmovl_high_u8(bytes));
-        let (l0, l1) = (
-            vreinterpretq_s16_u16(vandq_u16(w0, mask)),
-            vreinterpretq_s16_u16(vandq_u16(w1, mask)),
-        );
-        let (h0, h1) = (
-            vreinterpretq_s16_u16(vshrq_n_u16::<4>(w0)),
-            vreinterpretq_s16_u16(vshrq_n_u16::<4>(w1)),
-        );
-        low_acc = vmlal_s16(low_acc, vget_low_s16(lo0), vget_low_s16(l0));
-        high_acc = vmlal_high_s16(high_acc, lo0, l0);
-        low_acc = vmlal_s16(low_acc, vget_low_s16(lo1), vget_low_s16(l1));
-        high_acc = vmlal_high_s16(high_acc, lo1, l1);
-        low_acc = vmlal_s16(low_acc, vget_low_s16(hi0), vget_low_s16(h0));
-        high_acc = vmlal_high_s16(high_acc, hi0, h0);
-        low_acc = vmlal_s16(low_acc, vget_low_s16(hi1), vget_low_s16(h1));
-        high_acc = vmlal_high_s16(high_acc, hi1, h1);
-    }
-    let total = vaddvq_s32(vaddq_s32(low_acc, high_acc));
-    let rest = steps * 16;
-    total.wrapping_add(nibbles_scalar(&lo[rest..n], &hi[rest..n], &packed[rest..n]))
-}
-
-/// The entry [`select_nibbles`] returns on aarch64.
-#[cfg(target_arch = "aarch64")]
-fn nibbles_neon_baseline(lo: &[i16], hi: &[i16], packed: &[u8]) -> i32 {
-    // SAFETY: NEON is part of the aarch64 baseline, as for `dot_neon_baseline`.
-    unsafe { nibbles_neon(lo, hi, packed) }
-}
-
 /// The fastest 4-bit kernel this CPU has, chosen as [`select`] chooses.
 pub(crate) fn select_nibbles() -> (NibbleKernel, &'static str) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         return (nibbles_avx2_detected, "avx2");
     }
-    #[cfg(target_arch = "aarch64")]
-    return (nibbles_neon_baseline, "neon");
-    #[allow(unreachable_code)]
     (nibbles_scalar, "scalar")
 }
 
 /// Every 4-bit kernel this CPU can run.
 #[cfg(test)]
 pub(crate) fn available_nibbles() -> Vec<(NibbleKernel, &'static str)> {
-    let mut kernels: Vec<(NibbleKernel, &'static str)> = vec![(nibbles_scalar, "scalar")];
+    let scalar: (NibbleKernel, &'static str) = (nibbles_scalar, "scalar");
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
-        kernels.push((nibbles_avx2_detected, "avx2"));
+        return vec![scalar, (nibbles_avx2_detected, "avx2")];
     }
-    #[cfg(target_arch = "aarch64")]
-    kernels.push((nibbles_neon_baseline, "neon"));
-    kernels
+    vec![scalar]
 }
 
 /// The `f32` codec's dot product: eight lanes, summed in one fixed order.
