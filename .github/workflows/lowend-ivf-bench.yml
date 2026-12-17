@@ -53,7 +53,7 @@ jobs:
       - name: Cold queries under low-end profiles
         run: |
           set -euo pipefail
-          disk=/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE "$DATA")")
+          src=$(findmnt -no SOURCE -T "$DATA"); disk=/dev/$(lsblk -no PKNAME "$src"); [ "$disk" = /dev/ ] && disk=$src
           echo "throttling $disk"
           mkdir -p results
           cp "$DATA/build.json" results/
