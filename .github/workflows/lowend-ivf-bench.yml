@@ -1,0 +1,101 @@
+name: Low-end IVF bench
+
+# Cold-query latency of the IVF-SQ8 index under low-end limits: 4 GB RAM, 2 cores and a
+# throttled disk. Runs on pushes to its own branch, or by hand.
+on:
+  push:
+    branches: [bench-lowend-ivf]
+    paths: [".github/workflows/lowend-ivf-bench.yml", "experiments/ann/lowend-ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      RELEASE_REPO: Otzaria/SeforimLibrary
+      RELEASE_TAG: vectors-daas-p256-windows-v43-20261212161059
+      DATA: /mnt/bench
+      CI_DIR: experiments/ann/lowend-ci
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Runner
+        run: |
+          nproc; free -g; df -h / /mnt; lsblk -o NAME,SIZE,ROTA,MOUNTPOINT
+          python3 --version
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq zstd
+          python -m pip install --quiet faiss-cpu==1.16.1 numpy
+          echo "PY=$(which python)" >> "$GITHUB_ENV"
+
+      - name: Vector package
+        run: |
+          sudo mkdir -p "$DATA" && sudo chown "$USER" "$DATA"
+          gh release download "$RELEASE_TAG" -R "$RELEASE_REPO" -p '*.oxv.zst.part-*' -D "$DATA"
+          cat "$DATA"/*.oxv.zst.part-* | zstd -d -q -o "$DATA/base.oxv"
+          rm "$DATA"/*.oxv.zst.part-*
+          ls -l "$DATA"
+
+      - name: Build the index
+        run: python "$CI_DIR/build.py" "$DATA/base.oxv" "$DATA" "$CI_DIR/queries.f32"
+
+      - name: Cold queries under low-end profiles
+        run: |
+          set -euo pipefail
+          disk=/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE "$DATA")")
+          echo "throttling $disk"
+          mkdir -p results
+          cp "$DATA/build.json" results/
+          for profile in emmc sata nvme; do
+            case $profile in
+              emmc) lim=(-p "IOReadBandwidthMax=$disk 150M" -p "IOReadIOPSMax=$disk 3000") ;;
+              sata) lim=(-p "IOReadBandwidthMax=$disk 450M" -p "IOReadIOPSMax=$disk 20000") ;;
+              nvme) lim=() ;;
+            esac
+            run() {  # one cold query: caches dropped, fresh process, 4 GB, 2 cores, the disk limits
+              sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+              sudo systemd-run --quiet --scope -p MemoryMax=4G -p CPUQuota=200% "${lim[@]}" \
+                env OMP_NUM_THREADS=2 "$PY" "$CI_DIR/cold.py" "$DATA" "$@" \
+                | sed "s/^{/{\"profile\":\"$profile\",/" >> "results/$profile.jsonl"
+            }
+            for nprobe in 32 64 128; do
+              for qi in $(seq 0 118); do run "$qi" "$nprobe" ivf; done
+            done
+            for c in $(seq 0 13); do
+              for qi in $(seq 0 9); do run "$qi" 32 filter "$c"; done
+            done
+          done
+
+      - name: Summary
+        if: always()
+        run: |
+          python - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import glob, json, statistics as st, collections
+          print("| profile | mode | setting | n | cold p50 ms | cold p95 ms |\n|---|---|---|---|---|---|")
+          for f in sorted(glob.glob("results/*.jsonl")):
+              groups = collections.defaultdict(list)
+              for line in open(f):
+                  r = json.loads(line)
+                  key = (r["profile"], r["mode"], f"nprobe {r['nprobe']}" if r["mode"] == "ivf" else f"case {r['case']} ({r['vectors']} vectors)")
+                  groups[key].append(r["ms"])
+              for (p, m, s), v in sorted(groups.items()):
+                  v.sort()
+                  print(f"| {p} | {m} | {s} | {len(v)} | {st.median(v):.1f} | {v[max(0, int(len(v) * 0.95) - 1)]:.1f} |")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lowend-ivf-results
+          path: results/

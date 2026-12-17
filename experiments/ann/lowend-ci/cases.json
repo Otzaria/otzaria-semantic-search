@@ -1,0 +1,72 @@
+[
+{
+"case": "tiny_100_500",
+"start": 3947555,
+"end": 3947973
+},
+{
+"case": "tiny_100_500",
+"start": 1035249,
+"end": 1035584
+},
+{
+"case": "tiny_100_500",
+"start": 4288993,
+"end": 4289145
+},
+{
+"case": "small_500_2k",
+"start": 6714462,
+"end": 6715193
+},
+{
+"case": "small_500_2k",
+"start": 306965,
+"end": 308060
+},
+{
+"case": "small_500_2k",
+"start": 424438,
+"end": 426131
+},
+{
+"case": "medium_2k_10k",
+"start": 9781969,
+"end": 9788096
+},
+{
+"case": "medium_2k_10k",
+"start": 1659384,
+"end": 1666311
+},
+{
+"case": "medium_2k_10k",
+"start": 6643762,
+"end": 6646950
+},
+{
+"case": "large_10k_60k",
+"start": 10258641,
+"end": 10269611
+},
+{
+"case": "large_10k_60k",
+"start": 2063921,
+"end": 2074751
+},
+{
+"case": "large_10k_60k",
+"start": 8796851,
+"end": 8833553
+},
+{
+"case": "category_5pct",
+"start": 464318,
+"end": 1041714
+},
+{
+"case": "category_5pct",
+"start": 4170907,
+"end": 4753177
+}
+]
