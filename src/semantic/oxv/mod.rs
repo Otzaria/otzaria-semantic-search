@@ -22,7 +22,7 @@
 //! | [`codec`] | how a unit vector becomes a slot's bytes: `f32`, int8, and a rotation to int8 and 4 bits |
 //! | [`writer`] | tables first, then the vectors streamed in slot order |
 //! | [`reader`] | map a segment, check what is cheap to check, read records in place |
-//! | `kernel` | the exact integer dot products, 8- and 4-bit, scalar, AVX2 and NEON |
+//! | `kernel` | the exact integer dot products, 8- and 4-bit, scalar (compiler-vectorized, NEON on aarch64) and AVX2 |
 //! | `rotation` | `rot192-i8i4`'s rotation: applied, and fitted by a deterministic eigen-decomposition |
 //! | [`scan`] | every live slot scored, on several threads, under a book filter, the best `k` kept |
 
