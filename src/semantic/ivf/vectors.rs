@@ -148,7 +148,7 @@ impl IvfVectors {
         if let Some(binding) = segment.ivf_binding() {
             if layout.file_len() != binding.index_len
                 || layout.nlist() as u64 != u64::from(binding.nlist)
-                || layout.head_crc32() != binding.index_head_crc32
+                || layout.fingerprint() != binding.index_fingerprint
             {
                 return Err(VectorStoreError::OpenFailed {
                     reason: format!(

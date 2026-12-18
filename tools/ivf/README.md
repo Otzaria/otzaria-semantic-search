@@ -28,7 +28,14 @@ shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
   inputs build the same bytes.
 - **A delta** (`--base-index`) is not trained: it takes the base's centroids and SQ ranges,
   so a small delta is not clustered on its own handful of vectors, and its codes are the
-  ones the base would hold. A base of another dimension or nlist is refused.
+  ones the base would hold. A base of another dimension or nlist is refused, and so is one
+  whose `.ivf.json` names a segment of another identity (model); without that file it is
+  built with a warning. The base's segment is recorded as `training.base_segment`. Any base
+  of the set's identity serves — the one installed, or a compaction's — since a quantizer
+  is a clustering of the model's space, not of a library version. A delta built without
+  `--base-index` trains on its own vectors, with a warning; clients search it alike, but a
+  device's compaction can carry indexes over to its new segment only when all of them are
+  on one quantizer, so a delta trained alone leaves the compacted segment unindexed.
 - **Rotation** (`--rotate SEED`, off by default): the index holds `R·x` for a random
   orthogonal `R` (QR of a seeded Gaussian matrix), so no single dimension carries an outsized
   share of a vector and SQ8's per-dimension ranges fit better. Inner products are unchanged.

@@ -116,7 +116,8 @@ fn a_stripped_segment_opens_against_its_own_index_alone() {
     for slot in 0..segment.slot_count() {
         assert_eq!(opened.locate(slot).unwrap(), full.locate(slot).unwrap());
     }
-    // The runs tables differ in the segment id they name, and so in their CRC, alone.
+    // The runs tables differ in the segment id and header CRC they name, and so in their
+    // CRC, alone.
     let (_, runs) = sidecar_paths(segment.path());
     let (a, b) = (
         std::fs::read(&runs).unwrap(),
@@ -126,7 +127,7 @@ fn a_stripped_segment_opens_against_its_own_index_alone() {
     let differing: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
     assert!(differing
         .iter()
-        .all(|&i| (24..40).contains(&i) || i >= a.len() - 4));
+        .all(|&i| (24..40).contains(&i) || (44..48).contains(&i) || i >= a.len() - 4));
 
     // Stripping again writes nothing over what is there.
     assert!(strip_beside(&segment, &out).is_err());

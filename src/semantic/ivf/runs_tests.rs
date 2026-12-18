@@ -88,7 +88,7 @@ fn a_written_table_opens_mapped_and_equal() {
     built.write(&path).unwrap();
     assert_eq!(
         std::fs::metadata(&path).unwrap().len() as usize,
-        56 + 8 * (segment.books().len() + 1)
+        64 + 8 * (segment.books().len() + 1)
             + 12 * built.run_count()
             + 2 * segment.slot_count() as usize
             + 4
@@ -96,7 +96,7 @@ fn a_written_table_opens_mapped_and_equal() {
     let opened = Runs::open(&path, &layout, &segment).unwrap();
     assert_eq!(opened.all(), built.all());
     assert_eq!(opened.to_bytes(), built.to_bytes());
-    assert_eq!(opened.index_head_crc32(), layout.head_crc32());
+    assert_eq!(opened.index_crc(), layout.fingerprint());
     check_coverage(&opened, &layout, &segment);
 }
 
@@ -139,7 +139,7 @@ fn a_damaged_or_foreign_table_is_refused() {
     let (_, _, segment, layout) = fixture(&dir, 3);
     let good = build_runs(&layout, &segment).unwrap().to_bytes();
     let path = dir.join("bad.ivf.runs");
-    let runs_at = 56 + 8 * (segment.books().len() + 1);
+    let runs_at = 64 + 8 * (segment.books().len() + 1);
     let lists_at = good.len() - 4 - 2 * segment.slot_count() as usize;
 
     let mut flipped = good.clone();
@@ -161,7 +161,7 @@ fn a_damaged_or_foreign_table_is_refused() {
 
     // A book start that falls back.
     let mut falling = good.clone();
-    falling[64..72].copy_from_slice(&u64::MAX.to_le_bytes());
+    falling[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
     let reason = refusal(&path, &resealed(falling), &layout, &segment);
     assert!(reason.contains("do not rise"), "{reason}");
 
@@ -171,17 +171,24 @@ fn a_damaged_or_foreign_table_is_refused() {
     let reason = refusal(&path, &resealed(short), &layout, &segment);
     assert!(reason.contains("do not fill"), "{reason}");
 
-    // A table of the first version: no head CRC, no slots' lists.
+    // A table of the first version: no bindings, no slots' lists.
     let mut v1 = good.clone();
     v1[8..12].copy_from_slice(&1u32.to_le_bytes());
     let reason = refusal(&path, &resealed(v1), &layout, &segment);
     assert!(reason.contains("version 1"), "{reason}");
 
-    // Built against another training of the index.
-    let mut other_index = good.clone();
-    other_index[44] ^= 1;
-    let reason = refusal(&path, &resealed(other_index), &layout, &segment);
-    assert!(reason.contains("other than"), "{reason}");
+    // Built from other bytes under the segment's id, or against another index; a slot count
+    // that is not the segment's.
+    for (at, says) in [
+        (44, "other bytes"),
+        (48, "another index"),
+        (56, "another id"),
+    ] {
+        let mut other = good.clone();
+        other[at] ^= 1;
+        let reason = refusal(&path, &resealed(other), &layout, &segment);
+        assert!(reason.contains(says), "{reason}");
+    }
 
     // A slot naming a list past the last, and one naming another list than its own.
     let mut past_last = good.clone();
@@ -232,4 +239,30 @@ fn an_index_whose_ids_are_not_the_slots_is_refused() {
     let layout = IvfLayout::open(&index_path).unwrap();
     let error = build_runs(&layout, &segment).unwrap_err().to_string();
     assert!(error.contains("not a slot"), "{error}");
+}
+
+#[test]
+fn a_table_opens_only_beside_the_bytes_and_the_index_it_was_built_from() {
+    let (dir_a, dir_b) = (
+        TempDir::new("ivf_runs_bound_a"),
+        TempDir::new("ivf_runs_bound_b"),
+    );
+    // The same keys in the same slots, other vectors: one segment id, other bytes — a
+    // release published again — and another index.
+    let (_, _, segment_a, layout_a) = fixture(&dir_a, 5);
+    let (_, _, segment_b, layout_b) = fixture(&dir_b, 6);
+    assert_eq!(segment_a.segment_id(), segment_b.segment_id());
+    assert_ne!(segment_a.header_crc32(), segment_b.header_crc32());
+    assert_eq!(layout_a.nlist(), layout_b.nlist());
+    let path = dir_a.join("seg.ivf.runs");
+    build_runs(&layout_a, &segment_a)
+        .unwrap()
+        .write(&path)
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(Runs::open(&path, &layout_a, &segment_a).is_ok());
+    let reason = refusal(&path, &bytes, &layout_a, &segment_b);
+    assert!(reason.contains("other bytes"), "{reason}");
+    let reason = refusal(&path, &bytes, &layout_b, &segment_a);
+    assert!(reason.contains("another index"), "{reason}");
 }

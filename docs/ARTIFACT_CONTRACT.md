@@ -69,6 +69,7 @@ JSON ב־camelCase, `format: "otzaria-vectors-release"`, `formatVersion: 1`
 | `provenance` | מי הטמיע: §4.4 |
 | `files` | הקבצים להורדה (דחוסים/מחולקים), בצורת `PatchFileEntry` של ה־updater; עניינו של הלקוח |
 | `requires`, `builtBy` | ללקוח ולאנשים; ה־crate אינו קורא אותם |
+| `ivf` | אופציונלי: אינדקס ה־IVF שפורסם ליד ה־segment — `index` (`sha256`, `size` של `<id>.ivf.faiss`), `nlist`, `rotation` (של `<id>.ivf.rot`, כשנבנה עם סיבוב), `baseSegmentId` (ה־base שה־quantizer שלו שימש delta). נגזר מה־segment, ולכן מחוץ לחבילה ול־digest שלה; `release-ivf` כותב אותו, ו־`install_ivf` מתקין לפיו — §5.1 |
 | `createdAt` | חותמת זמן |
 
 **ה־SHA-256 של בתי ה־manifest מתפרסם מחוץ לו**, ונמסר להתקנה כ־
@@ -335,11 +336,11 @@ section אחר הוא בדיוק הבתים של ה־segment המלא שממנו
 להורדה; האינדקס עצמו נשאר 3.05 GB.
 
 `IVF_BINDING`, 72 בתים: `source_segment_id [16]` (ה־segment המלא), `index_len u64` (אורך
-קובץ האינדקס), `index_sha256 [32]`, `index_head_crc32 u32` — CRC-32 של הקובץ עד הרשימה
-הראשונה: ה־header, ה־centroids, טווחי ה־quantizer וגודלי הרשימות — `nlist u32`,
+קובץ האינדקס), `index_sha256 [32]`, `index_fingerprint u32` — `IvfLayout::fingerprint`, CRC-32 של
+ה־centroids, טווחי ה־quantizer ואורכי הרשימות — `nlist u32`,
 `rotation_crc32 u32` ו־`flags u32` (ביט 0: האינדקס מחזיק וקטורים מסובבים, ו־`R` ב־`<id>.ivf.rot`,
 שה־CRC-32 של כל הקובץ שלו הוא `rotation_crc32`; ביט לא מוכר נדחה). הפתיחה בודקת את האורך,
-את `nlist`, את ה־CRC של הראש (4 MB, פחות ממילישנייה) ואת קובץ הסיבוב — נדרש כשהוא נקוב,
+את `nlist`, את טביעת האינדקס (`fingerprint`, ‏4 MB, פחות ממילישנייה) ואת קובץ הסיבוב — נדרש כשהוא נקוב,
 ונדחה כשאינו — ומסרבת לאינדקס אחר;
 ה־SHA-256 המלא קושר את המזהה (§3.6). ה־codec נשאר ב־`CODEC_PARAMS` ובזהות, אבל segment כזה
 מותר רק ב־codec שהדירוג שלו הוא קוסינוס (`f32`, `rot192-i8i4`), כדי שהציונים שלו ייפגשו עם אלה
@@ -357,7 +358,7 @@ section אחר הוא בדיוק הבתים של ה־segment המלא שממנו
 `VECTORS` שלו, כמו בסריקה המדויקת, והאינדקס רק בוחר מועמדים. segment בלי וקטורים מתעלם
 מ־rerank. ההחלטה גרה במקום אחד, `SlotRanker::new` (`ranks_through_index`). שאילתה מסובבת
 (`R·q`) במקום אחד, `IvfVectors::index_query`, ו־`decode` מחזיר בעזרת `Rᵀ`. הטבלה, שנפתחת ממופה,
-נבדקת בפתיחה: ה־CRC שלה, ה־CRC של ראש האינדקס, וכל רשימה נקובה בדיוק במספר ה־slots שהיא
+נבדקת בפתיחה: ה־CRC שלה, ה־CRC של ה־header של ה־segment, טביעת האינדקס, וכל רשימה נקובה בדיוק במספר ה־slots שהיא
 מחזיקה (10–16 ms ב־11.5M slots); היפוך ה־ids בפתיחה במקומה עלה 50–200 ms ו־92 MB בזיכרון.
 
 **מה מסרב:**
@@ -507,12 +508,27 @@ SHA-256 מעל `"otzaria-vector-identity-v1\n"` ושורת `path=value\n` לכל
 ├── segments/<sid>.oxv           segments, בלתי משתנים: שם שאינו נכתב על בתים אחרים
 ├── segments/<sid>.package.json  ה־manifest שה־segment הותקן ממנו
 ├── segments/<sid>.corrupt       פסק דין: ה־SHA-256 של מה שהקובץ מחזיק, והסיבה; דור שמונה בתים אחרים אינו נפתח
+├── segments/<sid>.ivf.faiss     אופציונלי: אינדקס ה־IVF שה־manifest מונה (`ivf`), כפי שפורסם
+├── segments/<sid>.ivf.rot       הסיבוב שלו, כשנבנה עם אחד
+├── segments/<sid>.ivf.runs      טבלת ה־runs, נבנית על המכשיר מהאינדקס ומה־segment, וקשורה לשניהם; גם הרשימה של כל slot (OXVRUNS1 v2)
 ├── gen-000007/set.json          דור אחד: אילו segments, באיזה סדר, ספירות, זהות
 ├── gen-000007/<sid>.del         bitmap של slots מתים ב־segment, בדור הזה (OXVDEL1)
 ├── gen-000007/<sid>.links       לאן כל רשומת foreign של delta מצביעה, בדור הזה (OXVLNK1)
 ├── staging/                     עבודה בתהליך; שחזור מוחק
 └── incoming/                    מקום שבו המארח מניח הורדה כדי שההתקנה תיקח אותה
 ```
+
+קובצי ה־IVF אינם חלק מההתקנה: `install_ivf` מתקין אותם אחריה — עם ה־segment, מאוחר
+יותר, או לעולם לא — אחרי שבדק אותם מול ה־`ivf` של `<sid>.package.json` ומול ה־segment,
+ובנה את טבלת ה־runs (שבריר שנייה גם ל־11.5 מיליון slots). טבלת ה־runs רושמת את ה־CRC של
+ה־header של ה־segment (שמכיל את ה־CRC של כל section, ודרך BLOCK_CRCS של כל block) ואת
+טביעת האצבע של האינדקס, כך ש־sidecar אינו נפתח ליד בתים אחרים שקיבלו את שם הקובץ — שחרור
+שפורסם שוב באותו id — ולא ליד אינדקס אחר. sidecar שנדחה עולה במהירות, לא בתוצאות: ה־segment
+נסרק במלואו. הם הולכים עם שאר קובצי ה־segment כשאף דור אינו משתמש בו. segment שדחיסה
+כותבת מקבל שם חדש: כשלכל המקורות יש אינדקס, כולם על quantizer אחד (base ו־deltas שנבנו
+עם `--base-index` עליו), הדחיסה כותבת לו אינדקס מהקודים שלהם — הקוד של כל slot מועתק תחת
+ה־id החדש, בלי אימון ובלי וקטורים — ואת טבלת ה־runs שלו; אחרת הוא נסרק במלואו עד שנבנה
+אינדקס לבתים שלו.
 
 כל קובץ נכתב פעם אחת, בשם זמני, מוזרם לדיסק ומוחלף ב־rename, והתיקייה שלו מוזרמת לדיסק
 לפני שמצביע מונה אותו: ה־segment ו־`segments/`, קובצי הדור, הרשומה של הדור החדש בתיקיית

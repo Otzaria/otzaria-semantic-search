@@ -516,8 +516,8 @@ pub const BINDING_ROTATED: u32 = 1 << 0;
 ///  0  [u8; 16] source_segment_id   the full segment's id
 /// 16  u64 index_len                the index file's length
 /// 24  [u8; 32] index_sha256        SHA-256 of the whole index file
-/// 56  u32 index_head_crc32         CRC-32 of the file before its first list: header,
-///                                  centroids, quantizer ranges and list sizes
+/// 56  u32 index_fingerprint        the index's `IvfLayout::fingerprint`: CRC-32 of its
+///                                  centroids, quantizer ranges and list lengths
 /// 60  u32 nlist
 /// 64  u32 rotation_crc32           CRC-32 of the whole `<id>.ivf.rot`, when rotated
 /// 68  u32 flags                    bit 0: rotated
@@ -527,7 +527,7 @@ pub struct IvfBinding {
     pub source_segment_id: [u8; 16],
     pub index_len: u64,
     pub index_sha256: [u8; 32],
-    pub index_head_crc32: u32,
+    pub index_fingerprint: u32,
     pub nlist: u32,
     pub rotation_crc32: u32,
     pub flags: u32,
@@ -539,7 +539,7 @@ impl IvfBinding {
         out[0..16].copy_from_slice(&self.source_segment_id);
         out[16..24].copy_from_slice(&self.index_len.to_le_bytes());
         out[24..56].copy_from_slice(&self.index_sha256);
-        out[56..60].copy_from_slice(&self.index_head_crc32.to_le_bytes());
+        out[56..60].copy_from_slice(&self.index_fingerprint.to_le_bytes());
         out[60..64].copy_from_slice(&self.nlist.to_le_bytes());
         out[64..68].copy_from_slice(&self.rotation_crc32.to_le_bytes());
         out[68..72].copy_from_slice(&self.flags.to_le_bytes());
@@ -556,7 +556,7 @@ impl IvfBinding {
             source_segment_id: bytes[0..16].try_into().expect("16 bytes"),
             index_len: le_u64(bytes, 16),
             index_sha256: bytes[24..56].try_into().expect("32 bytes"),
-            index_head_crc32: le_u32(bytes, 56),
+            index_fingerprint: le_u32(bytes, 56),
             nlist: le_u32(bytes, 60),
             rotation_crc32: le_u32(bytes, 64),
             flags: le_u32(bytes, 68),
@@ -712,7 +712,7 @@ mod tests {
             source_segment_id: [1; 16],
             index_len: 2,
             index_sha256: [3; 32],
-            index_head_crc32: 4,
+            index_fingerprint: 4,
             nlist: 5,
             rotation_crc32: 6,
             flags: BINDING_ROTATED,

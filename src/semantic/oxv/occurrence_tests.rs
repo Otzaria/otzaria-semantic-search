@@ -6,7 +6,7 @@ use super::format::{
 };
 use super::occurrence::Occurrence;
 use super::reader::Segment;
-use super::testing::{key, spec, TempDir};
+use super::testing::{key, spec, Random, TempDir};
 use super::writer::SegmentBuilder;
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
@@ -616,4 +616,83 @@ fn occurrence_record_budget_keeps_other_books_and_filtered_role() {
             assert!(hit.records.iter().any(|record| record.book.as_ref() == "a"));
         }
     }
+}
+
+/// Rows of `width`-byte keys, sorted, and every lookup `equal_range` answers against a
+/// linear scan: present keys, absent ones, and keys past either end.
+fn check_equal_range(mut keys: Vec<Vec<u8>>, random: &mut Random) {
+    use crate::semantic::oxv::reader::equal_range;
+    keys.sort();
+    let naive = |wanted: &[u8]| {
+        let start = keys
+            .iter()
+            .position(|k| k.as_slice() >= wanted)
+            .unwrap_or(keys.len());
+        let end = start
+            + keys[start..]
+                .iter()
+                .take_while(|k| k.as_slice() == wanted)
+                .count();
+        start..end
+    };
+    let width = keys.first().map_or(8, Vec::len);
+    let mut wanted: Vec<Vec<u8>> = keys.iter().step_by(7).cloned().collect();
+    wanted.extend((0..200).map(|_| (0..width).map(|_| random.next() as u8).collect()));
+    wanted.push(vec![0; width]);
+    wanted.push(vec![0xFF; width]);
+    for wanted in &wanted {
+        assert_eq!(
+            equal_range(keys.len(), |at| keys[at].as_slice(), wanted),
+            naive(wanted),
+            "{wanted:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_lookup_finds_exactly_the_rows_a_scan_does_however_keys_are_spread() {
+    let mut random = Random(41);
+    let digest = |random: &mut Random, width: usize| -> Vec<u8> {
+        (0..width).map(|_| random.next() as u8).collect()
+    };
+    for width in [8, 16] {
+        // Digests, some repeated, one repeated a thousand times.
+        let mut keys: Vec<Vec<u8>> = (0..20_000).map(|_| digest(&mut random, width)).collect();
+        for i in 0..2_000 {
+            keys.push(keys[i * 3].clone());
+        }
+        keys.extend(std::iter::repeat_n(keys[5].clone(), 1_000));
+        check_equal_range(keys, &mut random);
+        // Small integers: every prefix but the last bytes is zero, nothing like a digest.
+        let keys = (0..5_000u64)
+            .map(|n| {
+                let mut key = vec![0; width];
+                key[width - 8..].copy_from_slice(&(n * n / 7).to_be_bytes());
+                key
+            })
+            .collect();
+        check_equal_range(keys, &mut random);
+        // Clustered at both ends of the key space.
+        let keys = (0..5_000)
+            .map(|i| {
+                let mut key = digest(&mut random, width);
+                key[..3].copy_from_slice(if i % 2 == 0 { &[0, 0, 0] } else { &[0xFF; 3] });
+                key
+            })
+            .collect();
+        check_equal_range(keys, &mut random);
+        // One key, a single row, no rows.
+        check_equal_range(vec![vec![9; width]; 3_000], &mut random);
+        check_equal_range(vec![digest(&mut random, width)], &mut random);
+        check_equal_range(Vec::new(), &mut random);
+    }
+    // Sixteen-byte keys alike in their first eight bytes: the prefix cannot tell them apart.
+    let keys = (0..3_000u64)
+        .map(|n| {
+            let mut key = vec![7; 16];
+            key[8..].copy_from_slice(&(n / 3).to_be_bytes());
+            key
+        })
+        .collect();
+    check_equal_range(keys, &mut random);
 }

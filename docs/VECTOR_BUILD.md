@@ -343,6 +343,36 @@ The uncompressed values are the whole segment's, also for one part of a split fi
 command prints the SHA-256 of the manifest it wrote: that is the value published outside
 it, which an install checks. `files` is not part of the package digest.
 
+**The IVF index.** Optional, and outside the package: a client without it scans exactly.
+Built on the server from the warehouse's original vectors, then named in the release
+manifest's `ivf` before `release-files` lists the downloads:
+
+```sh
+python3 tools/ivf/build_ivf.py --segment $R/segment.oxv --warehouse $W                  # a base
+python3 tools/ivf/build_ivf.py --segment $D/segment.oxv --warehouse $W \
+    --base-index $R/segment.ivf.faiss                                                   # a delta
+otzaria-semantic-search release-ivf --release $R/release.json --index $R/segment.ivf.faiss
+```
+
+`release-ivf` checks that the index holds the segment's slots, each once, at its width (it
+builds the runs table to know), and records the index's SHA-256, size and `nlist` — and,
+with `--rotation`, the `.ivf.rot` of an index built with `--rotate`; for a delta, the base
+whose quantizer it reused, from the build's `.ivf.json`. A delta should reuse the published
+base's quantizer (`--base-index`): its codes are then the ones that base would hold, and it
+is not clustered on its own few vectors. Publish `<id>.ivf.faiss` (and `.ivf.rot`) beside
+the segment's files; the runs table is not published. A client installs the segment, then
+calls `install_ivf` with the downloaded index: it is checked against the manifest the
+install kept and against the segment, its runs table is built there (about 0.1 s for the
+11.5M-slot base), and the files are placed beside the segment.
+
+A segment a device compacts is never published, so no index is published for it. When
+every segment compacted has an index, all on one quantizer — a base's and deltas built with
+`--base-index` on it — the compaction carries them over: each new slot's 8-bit code is
+copied from where it was, under its new id, with no training and no vectors, and its runs
+table is built. Otherwise (a delta trained alone, or without an index) the compacted
+segment is scanned exactly until the next base. So deltas should always be built on the
+published base's quantizer.
+
 A removed book's records go when their keys go. A record of a removed book whose key
 lives on in another book stays in the device's set, and a resolver drops it as stale. A
 compaction keeps it too, because a `LiveKeySource` that does not know a book keeps that

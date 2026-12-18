@@ -19,18 +19,25 @@
 //! 16  u64 run_count
 //! 24  [u8; 16] segment_id               the segment's header
 //! 40  u32 nlist
-//! 44  u32 index_head_crc32              CRC-32 of the index's head (`IvfLayout::head_range`)
-//! 48  u64 slot_count
-//! 56  u64 book_start[book_count + 1]    book b's runs are runs[book_start[b]..book_start[b + 1]]
+//! 44  u32 segment_crc                   the segment's [`Segment::header_crc32`]
+//! 48  u32 index_crc                     the index's [`IvfLayout::fingerprint`]
+//! 52  u32 reserved = 0
+//! 56  u64 slot_count
+//! 64  u64 book_start[book_count + 1]    book b's runs are runs[book_start[b]..book_start[b + 1]]
 //!  …  run_count × (list u32, offset u32, count u32)
 //!  …  slot_count × u16 list             the list holding each slot
 //!  …  u32 CRC-32 of every byte before it
 //! ```
 //!
+//! The table binds the pair: the index and the runs open only beside the segment whose bytes
+//! they were built from — not one that took its file name, as a compaction's or a release
+//! published again under the same id would, nor one of the same slot count — and the runs
+//! only with the index they were built against.
+//!
 //! A book's runs are sorted by `(list, offset)`, and runs that touch are merged. A slot a
 //! book reaches twice — an extra of the book naming one of its own slots — is in one run
-//! once. Foreign records have no slot in this segment and no run. Version 1 had neither
-//! the head's CRC nor the slots' lists, and is refused.
+//! once. Foreign records have no slot in this segment and no run. Version 1 bound neither
+//! the segment's bytes nor the index, and had no slots' lists; it is refused.
 
 use crate::errors::VectorStoreError;
 use crate::semantic::ivf::layout::IvfLayout;
@@ -43,7 +50,7 @@ use std::sync::Mutex;
 
 pub const MAGIC: [u8; 8] = *b"OXVRUNS1";
 pub const VERSION: u32 = 2;
-const HEADER_LEN: usize = 56;
+const HEADER_LEN: usize = 64;
 const RUN_LEN: usize = 12;
 /// A slot's list is stored in 16 bits.
 pub const MAX_NLIST: usize = 1 << 16;
@@ -77,8 +84,9 @@ enum Store {
 /// A segment's runs table, built or opened.
 pub struct Runs {
     segment_id: [u8; 16],
+    segment_crc: u32,
+    index_crc: u32,
     nlist: u32,
-    index_head_crc32: u32,
     slot_count: u32,
     book_start: Box<[u64]>,
     store: Store,
@@ -110,9 +118,9 @@ impl Runs {
         self.nlist
     }
 
-    /// CRC-32 of the head of the index the table was built against.
-    pub fn index_head_crc32(&self) -> u32 {
-        self.index_head_crc32
+    /// The [`IvfLayout::fingerprint`] of the index the table was built against.
+    pub fn index_crc(&self) -> u32 {
+        self.index_crc
     }
 
     pub fn slot_count(&self) -> u32 {
@@ -176,7 +184,9 @@ impl Runs {
         out.extend_from_slice(&(runs.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.segment_id);
         out.extend_from_slice(&self.nlist.to_le_bytes());
-        out.extend_from_slice(&self.index_head_crc32.to_le_bytes());
+        out.extend_from_slice(&self.segment_crc.to_le_bytes());
+        out.extend_from_slice(&self.index_crc.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&u64::from(self.slot_count).to_le_bytes());
         for start in self.book_start.iter() {
             out.extend_from_slice(&start.to_le_bytes());
@@ -258,8 +268,12 @@ impl Runs {
         let run_count = u64::from_le_bytes(map[16..24].try_into().expect("eight bytes"));
         let segment_id: [u8; 16] = map[24..40].try_into().expect("sixteen bytes");
         let nlist = u32_at(&map, 40);
-        let index_head_crc32 = u32_at(&map, 44);
-        let slot_count = u64::from_le_bytes(map[48..56].try_into().expect("eight bytes"));
+        let segment_crc = u32_at(&map, 44);
+        let index_crc = u32_at(&map, 48);
+        if u32_at(&map, 52) != 0 {
+            return Err(corrupted("its reserved field is not 0".to_string()));
+        }
+        let slot_count = u64::from_le_bytes(map[56..64].try_into().expect("eight bytes"));
         if segment_id != segment.segment_id()
             || book_count != segment.books().len()
             || slot_count != u64::from(segment.slot_count())
@@ -269,10 +283,16 @@ impl Runs {
                 segment.path().display()
             )));
         }
-        if nlist as usize != layout.nlist() || index_head_crc32 != layout.head_crc32() {
+        if segment_crc != segment.header_crc32() {
             return Err(open_failed(format!(
-                "it describes an index of {nlist} lists other than {}",
-                layout.path().display(),
+                "it was built from other bytes than {} holds under that id",
+                segment.path().display()
+            )));
+        }
+        if nlist as usize != layout.nlist() || index_crc != layout.fingerprint() {
+            return Err(open_failed(format!(
+                "it was built against another index than {}",
+                layout.path().display()
             )));
         }
         let runs_at = HEADER_LEN + (book_count + 1) * 8;
@@ -308,8 +328,9 @@ impl Runs {
         }
         let runs = Self {
             segment_id,
+            segment_crc,
+            index_crc,
             nlist,
-            index_head_crc32,
             slot_count: slot_count as u32,
             book_start,
             store: Store::Mapped {
@@ -429,7 +450,7 @@ fn slot_shares(slot_count: u32) -> Vec<std::ops::Range<u32>> {
 /// Each slot's place in the index, `list << 32 | offset`, from the index's ids, on every
 /// core. Refuses ids that are not each of the segment's slots exactly once, ascending in
 /// every list.
-fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<AtomicU64>, String> {
+pub(crate) fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<AtomicU64>, String> {
     if layout.ntotal() != u64::from(slot_count) {
         return Err(format!(
             "the index holds {} vectors and the segment {slot_count} slots",
@@ -589,8 +610,9 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
     }
     Ok(Runs {
         segment_id: segment.segment_id(),
+        segment_crc: segment.header_crc32(),
+        index_crc: layout.fingerprint(),
         nlist: layout.nlist() as u32,
-        index_head_crc32: layout.head_crc32(),
         slot_count: segment.slot_count(),
         book_start: book_start.into(),
         store: Store::Owned {

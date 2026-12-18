@@ -118,6 +118,7 @@ mod sys {
             xids: *const idx_t,
         ) -> c_int;
         pub fn faiss_write_index_fname(idx: *const FaissIndex, fname: *const c_char) -> c_int;
+        pub fn faiss_Index_reset(index: *mut FaissIndex) -> c_int;
     }
 }
 
@@ -497,6 +498,32 @@ pub(crate) fn write_test_index_trained_on(
             train.as_ptr(),
         ))
         .unwrap();
+        check(sys::faiss_Index_add_with_ids(
+            raw,
+            n as sys::idx_t,
+            vectors.as_ptr(),
+            ids.as_ptr(),
+        ))
+        .unwrap();
+        check(sys::faiss_write_index_fname(raw, fname.as_ptr())).unwrap();
+        sys::faiss_Index_free(raw);
+    }
+}
+
+/// Write an index over `vectors`, ids = their positions, to `path`, on the trained quantizer
+/// and SQ ranges of the index at `base`: what the build tool makes of a delta with
+/// `--base-index`, for tests.
+#[cfg(test)]
+pub(crate) fn write_test_index_on(path: &Path, base: &Path, vectors: &[f32]) {
+    let base = path_cstring(base).unwrap();
+    let fname = path_cstring(path).unwrap();
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: as in `write_test_index`; the index read is ours alone and freed below.
+    unsafe {
+        check(sys::faiss_read_index_fname(base.as_ptr(), 0, &mut raw)).unwrap();
+        let n = vectors.len() / sys::faiss_Index_d(raw) as usize;
+        let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
+        check(sys::faiss_Index_reset(raw)).unwrap();
         check(sys::faiss_Index_add_with_ids(
             raw,
             n as sys::idx_t,

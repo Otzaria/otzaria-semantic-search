@@ -478,7 +478,7 @@ otzaria-semantic-search/
 
 * [`src/semantic/ivf/`](../src/semantic/ivf/mod.rs) — **אינדקס ה-IVF שליד segment.**
   - `layout` — קובץ ה-FAISS נקרא במקומו: רשימות, centroids, טווחי SQ8, ראש הקובץ
-    (`head_crc32`), ציון ופענוח של קוד.
+    (`fingerprint`), ציון ופענוח של קוד.
   - `runs` — `<id>.ivf.runs` גרסה 2: ה-runs של כל ספר ברשימות, והרשימה של כל slot.
   - `vectors` — `IvfVectors`: slot בודד נמצא (רשימה + חיפוש בינארי ב-ids), מדורג ומפוענח;
     `index_query` הוא המקום היחיד שבו שאילתה הופכת לשאילתת האינדקס (`R·q` תחת סיבוב,

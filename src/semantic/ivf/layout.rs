@@ -59,8 +59,10 @@ pub struct IvfLayout {
     vmin: Box<[f32]>,
     vdiff: Box<[f32]>,
     lists: Box<[List]>,
-    /// Where the first list's codes start: everything before is the index's head.
-    head_len: usize,
+    /// Where the inverted lists' table starts: every byte before it is the trained index.
+    lists_at: usize,
+    /// No direct map is stored: nothing before `lists_at` names a vector.
+    no_direct_map: bool,
 }
 
 impl std::fmt::Debug for IvfLayout {
@@ -286,9 +288,10 @@ impl IvfLayout {
             ));
         }
 
+        let mut no_direct_map = false;
         match c.u8("the direct map's type")? {
             0 => {
-                c.vector(8, "the direct map")?;
+                no_direct_map = c.vector(8, "the direct map")?.0 == 0;
             }
             1 => {
                 c.vector(8, "the direct map")?;
@@ -342,6 +345,7 @@ impl IvfLayout {
         }
         let by_residual = c.bool("by_residual")?;
 
+        let lists_at = c.at;
         let lists = c.fourcc("the inverted lists' type")?;
         if &lists != b"ilar" {
             return unsupported(format!(
@@ -394,7 +398,6 @@ impl IvfLayout {
                 ))
             }
         }
-        let head_len = c.at;
         let mut total = 0u64;
         let mut table = Vec::with_capacity(nlist_usize);
         let row = code_size + 8;
@@ -432,9 +435,24 @@ impl IvfLayout {
             vmin: vmin.into(),
             vdiff: vdiff.into(),
             lists: table.into(),
-            head_len,
+            lists_at,
+            no_direct_map,
             map,
         })
+    }
+
+    /// The file's bytes before its inverted lists — the trained index, empty — with the
+    /// header's vector count set to `ntotal`: what an index of other vectors on the same
+    /// quantizer starts with. `None` when the file stores a direct map, which names the
+    /// vectors it holds.
+    pub fn head_bytes(&self, ntotal: u64) -> Option<Vec<u8>> {
+        if !self.no_direct_map {
+            return None;
+        }
+        let mut head = self.map[..self.lists_at].to_vec();
+        // "IwSq", d i32, then ntotal i64.
+        head[8..16].copy_from_slice(&(ntotal as i64).to_le_bytes());
+        Some(head)
     }
 
     pub fn path(&self) -> &Path {
@@ -457,17 +475,6 @@ impl IvfLayout {
     /// The file's length.
     pub fn file_len(&self) -> u64 {
         self.map.len() as u64
-    }
-
-    /// The bytes before the first list: the header, the centroids, the quantizer's ranges
-    /// and the list sizes — what names one training of one index.
-    pub fn head_range(&self) -> Range<usize> {
-        0..self.head_len
-    }
-
-    /// CRC-32 of [`Self::head_range`].
-    pub fn head_crc32(&self) -> u32 {
-        crc32fast::hash(&self.map[self.head_range()])
     }
 
     /// The `nprobe` FAISS stored, the default a search through FAISS starts from.
@@ -521,6 +528,21 @@ impl IvfLayout {
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect()
+    }
+
+    /// CRC-32 of what the index was trained to and holds: its centroids, its scalar
+    /// quantizer's ranges and every list's length. A delta built on its base's quantizer
+    /// differs from the base in its lengths; another training, in all three.
+    pub fn fingerprint(&self) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&self.map[self.centroids.clone()]);
+        for value in self.vmin.iter().chain(self.vdiff.iter()) {
+            hasher.update(&value.to_le_bytes());
+        }
+        for list in self.lists.iter() {
+            hasher.update(&(list.len as u64).to_le_bytes());
+        }
+        hasher.finalize()
     }
 
     /// How many vectors list `list` holds.

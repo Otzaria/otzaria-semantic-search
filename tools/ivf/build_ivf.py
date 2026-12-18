@@ -481,6 +481,26 @@ def parse_range(text: str) -> tuple[str, float]:
         raise argparse.ArgumentTypeError(f"{text}: ARG is a number") from error
 
 
+def base_segment(base_path: Path, segment) -> dict | None:
+    """The segment the base index was built for, from the `.ivf.json` beside it: refused if
+    another model's (its identity digest) or another codec epoch's; None, with a warning, if
+    there is no metadata to check."""
+    meta_path = base_path.with_suffix(".json")
+    if not meta_path.exists():
+        log(f"warning: no {meta_path.name} beside {base_path}: its segment's model is not checked")
+        return None
+    try:
+        built_for = json.loads(meta_path.read_text())["segment"]
+    except (ValueError, KeyError) as error:
+        raise BuildError(f"{meta_path}: not an IVF build's metadata ({error})") from error
+    if built_for.get("identity_digest") != segment.identity_digest:
+        raise BuildError(f"{base_path} was built for a segment of identity "
+                         f"{built_for.get('identity_digest')}, the delta's is {segment.identity_digest}")
+    if built_for.get("kind") not in ("base", "compacted"):
+        log(f"warning: {base_path} was built for a {built_for.get('kind')} segment, not a base")
+    return {k: built_for.get(k) for k in ("segment_id", "kind", "to_library_version")}
+
+
 def from_base(faiss, base_path: Path, d: int, nlist: int | None):
     """An empty index with the base's trained quantizer and SQ ranges."""
     base = faiss.read_index(str(base_path), faiss.IO_FLAG_MMAP_IFC)
@@ -583,10 +603,11 @@ def build(args) -> dict:
     if args.base_index:
         if args.rotate is not None:
             raise BuildError("--rotate with --base-index: a delta takes its base's rotation")
+        built_for = base_segment(args.base_index, segment)
         index, matrix = from_base(faiss, args.base_index, d, args.nlist)
         nlist = index.nlist
         hashes["base_index"] = sha256_file(args.base_index)
-        train_info = {"trained": False, "base_index": str(args.base_index)}
+        train_info = {"trained": False, "base_index": str(args.base_index), "base_segment": built_for}
         timings["train_s"] = 0.0
     else:
         nlist = args.nlist or default_nlist(n)

@@ -1048,7 +1048,7 @@ fn binding() -> super::format::IvfBinding {
         source_segment_id: [0; 16],
         index_len: 123_456,
         index_sha256: [7; 32],
-        index_head_crc32: 0xC0FF_EE00,
+        index_fingerprint: 0xC0FF_EE00,
         nlist: 4,
         rotation_crc32: 0,
         flags: 0,

@@ -76,7 +76,7 @@ pub fn strip_beside(segment: &Segment, out_dir: &Path) -> Result<Stripped, Vecto
         index_len: layout.file_len(),
         index_sha256: sha256_file(&index_path)
             .map_err(|error| commit(&index_path.display().to_string(), error))?,
-        index_head_crc32: layout.head_crc32(),
+        index_fingerprint: layout.fingerprint(),
         nlist: layout.nlist() as u32,
         rotation_crc32: rotation_crc32.unwrap_or(0),
         flags: if rotation_crc32.is_some() {

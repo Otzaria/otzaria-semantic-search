@@ -93,7 +93,29 @@ pub struct ReleaseManifest {
     /// Optional build strategy, replayed by G8; not needed to decode the segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_encoding: Option<serde_json::Value>,
+    /// The IVF index published beside the segment, for [`install_ivf`](super::install_ivf).
+    /// Derived from the segment and optional, so outside the package and its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ivf: Option<ReleaseIvf>,
     pub created_at: String,
+}
+
+/// The IVF sidecars a release publishes beside its segment: `<id>.ivf.faiss`, and the
+/// `<id>.ivf.rot` of an index built with a rotation. The runs table is not published: a
+/// client builds it from the index and the segment it installed, in a fraction of a second,
+/// bound to both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseIvf {
+    /// The uncompressed index.
+    pub index: ReleaseSegment,
+    pub nlist: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<ReleaseSegment>,
+    /// The base whose quantizer a delta's index reuses; none for an index trained on the
+    /// segment's own vectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_segment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +168,7 @@ impl ReleaseManifest {
             requires: None,
             built_by: None,
             vector_encoding: None,
+            ivf: None,
             created_at,
         };
         manifest.package_digest = manifest.package().digest();
@@ -1048,7 +1071,7 @@ fn flush_in_place(path: &Path) -> io::Result<()> {
 
 /// Copy `from` to `to` in blocks, hashing as it goes; a full filesystem is
 /// [`ArtifactError::InsufficientSpace`], and the partial copy is removed either way.
-fn copy_hashing(
+pub(super) fn copy_hashing(
     from: &Path,
     to: &Path,
     size: u64,
