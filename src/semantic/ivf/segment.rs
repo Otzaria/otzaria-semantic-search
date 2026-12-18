@@ -9,6 +9,7 @@ use super::runs::{Run, Runs};
 use crate::errors::VectorStoreError;
 use crate::semantic::oxv::reader::Segment;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The lists every search probes. Fixed, so every machine returns the same hits.
 pub const NPROBE: usize = 64;
@@ -29,6 +30,10 @@ pub struct SegmentIvf {
     faiss: FaissIvf,
     layout: IvfLayout,
     runs: Runs,
+    /// The centroids, then each list, once asked for ahead: asking again for pages the
+    /// cache holds costs a walk over them on every search. A list evicted since is read
+    /// as FAISS faults it, slower but alike.
+    prefetched: Box<[AtomicBool]>,
 }
 
 impl std::fmt::Debug for SegmentIvf {
@@ -69,10 +74,14 @@ impl SegmentIvf {
         }
         let runs = Runs::open(&runs, &layout, segment)?;
         let faiss = FaissIvf::open(&index)?;
+        let prefetched = (0..=layout.nlist())
+            .map(|_| AtomicBool::new(false))
+            .collect();
         Ok(Some(Self {
             faiss,
             layout,
             runs,
+            prefetched,
         }))
     }
 
@@ -106,7 +115,7 @@ impl SegmentIvf {
             for run in &runs {
                 reached[run.list as usize] = true;
             }
-            self.layout.willneed([prefetch::centroids(&self.layout)]);
+            self.prefetch_centroids();
             let mut probed = vec![false; nlist];
             for (list, _) in self
                 .faiss
@@ -128,8 +137,13 @@ impl SegmentIvf {
         mut runs: Vec<Run>,
     ) -> Result<Vec<(u32, f32)>, VectorStoreError> {
         runs.sort_unstable_by_key(|run| (run.list, run.offset));
+        let cold: Vec<Run> = runs
+            .iter()
+            .filter(|run| !self.list_prefetched(run.list as usize))
+            .copied()
+            .collect();
         self.layout
-            .willneed(prefetch::runs(&self.layout, &runs, true));
+            .willneed(prefetch::runs(&self.layout, &cold, true));
         let mut scores = Vec::with_capacity(runs.iter().map(|run| run.count as usize).sum());
         self.layout.scorer(query)?.score_runs(&runs, &mut scores);
         let mut scores = scores.into_iter();
@@ -145,14 +159,25 @@ impl SegmentIvf {
     }
 
     fn prefetch_probed(&self, query: &[f32]) -> Result<(), VectorStoreError> {
-        self.layout.willneed([prefetch::centroids(&self.layout)]);
+        self.prefetch_centroids();
         let lists = self.faiss.coarse(query, NPROBE)?;
-        self.layout.willneed(prefetch::lists(
-            &self.layout,
-            lists.iter().map(|&(list, _)| list as usize),
-            true,
-        ));
+        let cold = lists
+            .iter()
+            .map(|&(list, _)| list as usize)
+            .filter(|&list| !self.prefetched[list + 1].swap(true, Ordering::Relaxed));
+        self.layout
+            .willneed(prefetch::lists(&self.layout, cold, true));
         Ok(())
+    }
+
+    fn prefetch_centroids(&self) {
+        if !self.prefetched[0].swap(true, Ordering::Relaxed) {
+            self.layout.willneed([prefetch::centroids(&self.layout)]);
+        }
+    }
+
+    fn list_prefetched(&self, list: usize) -> bool {
+        self.prefetched[list + 1].load(Ordering::Relaxed)
     }
 }
 
