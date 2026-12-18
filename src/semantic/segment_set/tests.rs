@@ -82,6 +82,7 @@ fn expectation() -> InstallExpectation {
     InstallExpectation {
         identity: identity(),
         published_manifest_sha256: None,
+        update_from_identity_digest: None,
     }
 }
 
@@ -350,6 +351,90 @@ fn a_delta_applied_twice_or_out_of_date_changes_nothing() {
     let stale = release(&work, &v29(), Some(&v28));
     assert!(install(&dir, &stale).unwrap().already_applied);
     assert_eq!(SegmentSet::open(&dir).unwrap().generation(), 2);
+}
+
+#[test]
+fn update_only_base_checks_the_set_under_the_install_lock() {
+    let work = TempDir::new("set_update_only");
+    let dir = work.join("vectors");
+    let v30 = v30();
+    let mut v31 = v30.clone();
+    v31.version = 31;
+    let base29 = release(&work, &v29(), None);
+    let base31 = release(&work, &v31, None);
+
+    // The prepared local input may only be taken from incoming/ on success.
+    let incoming = dir.join(INCOMING_DIR);
+    std::fs::create_dir_all(&incoming).unwrap();
+    let base30 = release(&work, &v30, None);
+    let incoming30 = incoming.join("base30.oxv");
+    std::fs::copy(&base30.0, &incoming30).unwrap();
+    let source = InstallSource {
+        segment: &incoming30,
+        manifest_json: &base30.1,
+    };
+    let cancel = CancellationToken::new();
+    let mut expected = expectation();
+    expected.update_from_identity_digest = Some(expected.identity.identity_digest_hex());
+
+    let refused = |expected: &InstallExpectation| {
+        assert!(matches!(
+            install_package(&dir, &source, expected, &cancel),
+            Err(SemanticSearchError::Artifact(
+                ArtifactError::UpdatePreconditionFailed { .. }
+            ))
+        ));
+        assert!(source.segment.is_file());
+    };
+    refused(&expected);
+    assert!(!dir.join(CURRENT).exists());
+    install(&dir, &base29).unwrap();
+    let preflight = SegmentSet::open_without_recovery(&dir).unwrap();
+    assert_eq!(preflight.info().library_version, 29);
+    assert_eq!(
+        expected.update_from_identity_digest.as_deref(),
+        Some(preflight.info().identity_digest.as_str())
+    );
+    drop(preflight);
+
+    // A second writer published a newer base after the host's check.
+    install(&dir, &base31).unwrap();
+    let current = std::fs::read(dir.join(CURRENT)).unwrap();
+    let previous = std::fs::read(dir.join(PREVIOUS)).unwrap();
+    refused(&expected);
+    assert_eq!(std::fs::read(dir.join(CURRENT)).unwrap(), current);
+    assert_eq!(std::fs::read(dir.join(PREVIOUS)).unwrap(), previous);
+
+    // A valid fallback is insufficient for an update-only install.
+    std::fs::write(dir.join(CURRENT), b"unreadable").unwrap();
+    assert!(
+        SegmentSet::open_without_recovery(&dir)
+            .unwrap()
+            .info()
+            .recovered_from_previous
+    );
+    refused(&expected);
+    assert_eq!(std::fs::read(dir.join(CURRENT)).unwrap(), b"unreadable");
+    assert_eq!(std::fs::read(dir.join(PREVIOUS)).unwrap(), previous);
+    std::fs::write(dir.join(CURRENT), current).unwrap();
+
+    // The unguarded Base contract still lets the host replace 31 with 29.
+    install(&dir, &base29).unwrap();
+    refused(&InstallExpectation {
+        update_from_identity_digest: Some("ff".repeat(32)),
+        ..expected.clone()
+    });
+    let abandoned = dir.join(STAGING_DIR).join("crashed.oxv");
+    std::fs::create_dir_all(abandoned.parent().unwrap()).unwrap();
+    std::fs::write(&abandoned, b"an interrupted install").unwrap();
+    let report = install_package(&dir, &source, &expected, &cancel).unwrap();
+    assert_eq!(report.library_version, 30);
+    assert!(!abandoned.exists());
+
+    let current = std::fs::read(dir.join(CURRENT)).unwrap();
+    std::fs::copy(&base30.0, &incoming30).unwrap();
+    refused(&expected);
+    assert_eq!(std::fs::read(dir.join(CURRENT)).unwrap(), current);
 }
 
 #[test]
@@ -3393,6 +3478,7 @@ fn compaction_keeps_alias_backing_slots_without_a_live_neighbour() {
             &InstallExpectation {
                 identity,
                 published_manifest_sha256: None,
+                update_from_identity_digest: None,
             },
             &CancellationToken::new(),
         )
@@ -3504,6 +3590,7 @@ fn install_for(
         &InstallExpectation {
             identity: identity.clone(),
             published_manifest_sha256: None,
+            update_from_identity_digest: None,
         },
         &CancellationToken::new(),
     )

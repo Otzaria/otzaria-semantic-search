@@ -641,6 +641,7 @@ pub fn simulate_device(dir: &Path, chain: &[&Path]) -> Result<SegmentSet, Semant
             &InstallExpectation {
                 identity: manifest.identity,
                 published_manifest_sha256: Some(hex(&sha256(json.as_bytes()))),
+                update_from_identity_digest: None,
             },
             &CancellationToken::new(),
         )?;
