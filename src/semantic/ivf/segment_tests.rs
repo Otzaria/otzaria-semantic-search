@@ -517,3 +517,31 @@ fn a_delta_shares_its_base_rotation() {
     let (shared, total) = shared_best(&views, &ivfs, false, 20, 10);
     assert!(shared * 10 >= total * 9, "{shared} of {total}");
 }
+
+#[test]
+fn a_slot_two_ways_admitted_fills_one_place() {
+    let dir = TempDir::new("ivf_segment_twice");
+    let (segment, ivf) = fixture(&dir);
+    let views = [view(&segment)];
+    // Book 1's extras, and slot 17: book 0's, and an extra of book 3.
+    for filter in [books([1]), books([0, 3]), books([0, 1, 3])] {
+        let query = Random(13).unit(DIM);
+        let (all, _) = compare(&views, &[Some(&ivf)], &query, Some(&filter), 30_000, false);
+        for rerank in [false, true] {
+            let (exact, via_ivf) = compare(
+                &views,
+                &[Some(&ivf)],
+                &query,
+                Some(&filter),
+                all.len(),
+                rerank,
+            );
+            assert_eq!(via_ivf.len(), exact.len());
+            if rerank {
+                assert_eq!(exact, via_ivf);
+            } else {
+                assert_alike(&exact, &via_ivf);
+            }
+        }
+    }
+}
