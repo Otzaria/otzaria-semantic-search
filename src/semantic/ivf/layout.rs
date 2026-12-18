@@ -694,8 +694,10 @@ impl<'a> QueryScorer<'a> {
     }
 }
 
-/// `Σ w_i · c_i` over sixteen lanes summed in one fixed order: the lanes are independent
-/// chains, which the compiler turns into vector registers on every target.
+/// `Σ w_i · c_i` over sixteen lanes, summed in one fixed order: the lanes are independent
+/// chains, which the compiler turns into vector registers on every target. The lanes are
+/// summed first to last; a tree order makes LLVM shuffle the loop itself into two-wide
+/// pieces, measured four times slower on NEON.
 fn dot_codes(weights: &[f32], codes: &[u8]) -> f32 {
     let n = weights.len().min(codes.len());
     let (w_chunks, w_rest) = weights[..n].as_chunks::<16>();
@@ -706,12 +708,10 @@ fn dot_codes(weights: &[f32], codes: &[u8]) -> f32 {
             lanes[lane] += w[lane] * f32::from(c[lane]);
         }
     }
-    let mut eight = [0f32; 8];
-    for lane in 0..8 {
-        eight[lane] = lanes[lane] + lanes[lane + 8];
+    let mut total = 0f32;
+    for lane in lanes {
+        total += lane;
     }
-    let mut total = ((eight[0] + eight[4]) + (eight[1] + eight[5]))
-        + ((eight[2] + eight[6]) + (eight[3] + eight[7]));
     for (w, c) in w_rest.iter().zip(c_rest) {
         total += w * f32::from(*c);
     }
