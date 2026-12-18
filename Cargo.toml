@@ -154,3 +154,7 @@ optional = true
 [target.'cfg(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "windows", target_env = "msvc", any(target_arch = "aarch64", target_arch = "x86_64"))))'.dependencies.libloading]
 version = "0.9"
 optional = true
+
+# `flock` for the vector set's locks: `std`'s file locks are unsupported on Android.
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
