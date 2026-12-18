@@ -1,0 +1,72 @@
+# `tools/ivf/` — the IVF sidecar of a vector segment
+
+`build_ivf.py` builds, on the server, the approximate-search index a client maps beside each
+segment: `<id>.oxv` → `<id>.ivf.faiss` and `<id>.ivf.json`.
+
+```sh
+python3 tools/ivf/build_ivf.py --segment <id>.oxv --warehouse <dir>                    # a base
+python3 tools/ivf/build_ivf.py --segment <id>.oxv --warehouse <dir> --base-index <base>.ivf.faiss  # a delta
+python3 tools/ivf/build_ivf.py --segment <id>.oxv --decode --out-dir /tmp/x            # testing only
+```
+
+Requires numpy and `faiss-cpu==1.16.1`; any other faiss version is refused, since the file
+format and the k-means are what the clients and the runs table were checked against.
+
+## The index
+
+`IndexIVFScalarQuantizer(IndexFlatIP(d), d, nlist, QT_8bit, METRIC_INNER_PRODUCT)`, residual
+encoding (the default), written with `faiss.write_index`, `nprobe` stored as **64**, the
+shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
+
+- **ids are slots**, added in ascending slot order, so they ascend inside every inverted
+  list. Clients (and the per-book runs table built from the finished index) rely on that.
+- **nlist**: 4096 from 1M slots; below that, the power of two nearest `slots / 256`, at
+  least 1. `--nlist` overrides it.
+- **Training**: FAISS's default sample — at most 256 points per centroid, so 1,048,576 at
+  4096 lists — drawn with a fixed seed (`--seed`, default 1234, also `index.cp.seed`). The
+  scalar quantizer's ranges come from FAISS's own 100k subsample of the residuals. The same
+  inputs build the same bytes.
+- **A delta** (`--base-index`) is not trained: it takes the base's centroids and SQ ranges,
+  so a small delta is not clustered on its own handful of vectors, and its codes are the
+  ones the base would hold. A base of another dimension or nlist is refused.
+
+## The vectors
+
+Exactly one source:
+
+- `--warehouse DIR` — **production**. The original f32 vectors of the build machine's
+  warehouse (`docs/VECTOR_BUILD.md` §4). Each slot's stored key — the first 16 bytes of
+  the text's SHA-256 in format 2, the first 8 in format 3 — is looked up in `index.bin`.
+  A key with no record, a prefix that two records share, a repeated slot key, an index
+  that is not `keys.bin`'s or not of `warehouse.json`'s count, and a vector that is not
+  finite and unit-length are all refused. Building from the originals matters: decoding
+  the int8 codes and quantizing again to SQ8 rounds twice.
+- `--decode` — **testing only**. Decodes the segment's own codes (`f32`, `i8-sym-dim`,
+  `i8-sym-vec`, `rot192-i8i4`, the last back through `Rᵀ` into the model's space) and
+  re-normalises. The metadata says `"vector_source": "decoded-oxv"`, so such an index is
+  never mistaken for a production one.
+
+## Checks
+
+Before building: the segment's header CRC, every section CRC and every block CRC, and that
+CODEC_PARAMS hashes to the header's digest. After writing, the file is read back as a
+client reads it and must hold every slot exactly once, ids ascending in every list. The
+index is written as `.partial` and renamed only then; the JSON likewise.
+
+## `<id>.ivf.json`
+
+The faiss version, d, nlist, nprobe, ntotal, qtype, by_residual, the vector source (with the
+warehouse's identity, record count and `warehouse.json` hash, or the codec), the training
+sample, the segment's id, kind, format and library versions, SHA-256 of the segment, the
+index and a delta's base, the list sizes and imbalance factor, timings and peak RSS.
+
+## Tests
+
+```sh
+python3 -m pytest tools/ivf/test_build_ivf.py
+```
+
+Synthetic segments (only the sections the tool reads, every CRC correct) and warehouses:
+the slot → record mapping in both formats, the refusals, ascending ids, byte-identical
+rebuilds, the delta's reuse of the base, and the decoder against a hand computation. They
+skip without faiss.
