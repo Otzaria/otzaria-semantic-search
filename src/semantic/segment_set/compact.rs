@@ -593,6 +593,8 @@ fn carry_sources(sources: &[Segment]) -> Result<Carried, String> {
                 return Err(format!("{} has no IVF index", source.path().display()));
             }
             let layout = IvfLayout::open(&index).map_err(|error| error.to_string())?;
+            // Its header binds it to the segment and the index; its runs are not carried, the
+            // compacted segment's are built afresh.
             Runs::open(&runs, &layout, source).map_err(|error| error.to_string())?;
             Ok(layout)
         })
@@ -689,7 +691,9 @@ impl Carried {
             build_runs(&layout, target)
                 .and_then(|table| table.write(&runs))
                 .map_err(|error| error.to_string())?;
-            Runs::open(&runs, &layout, target).map_err(|error| error.to_string())?;
+            Runs::open(&runs, &layout, target)
+                .and_then(|table| table.verify(&layout, target))
+                .map_err(|error| error.to_string())?;
             if let Some(rotation) = &self.rotation {
                 files::write_atomically(&rotation_path(target.path()), rotation)
                     .map_err(|error| error.to_string())?;

@@ -114,9 +114,47 @@ fn each_slot_names_the_list_that_holds_it() {
     }
 }
 
+/// Every run of the table at `path` and every slot's list made garbage, in place, its CRC
+/// left as it was: runs past their lists' ends, in lists past the last, empty, or whose ends
+/// overflow `u32`; lists past the last for slots. Its header and book starts stay sound, so
+/// it opens.
+pub(crate) fn scramble(path: &Path, seed: u64) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as u64;
+    let (books, nlist) = (u32_at(12) as usize, u32_at(40));
+    let runs = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    let slots = u64::from_le_bytes(bytes[56..64].try_into().unwrap()) as usize;
+    let runs_at = HEADER_LEN + (books + 1) * 8;
+    let lists_at = runs_at + runs * RUN_LEN;
+    let mut random = Random(seed);
+    for run in 0..runs {
+        let r = random.next();
+        let (offset, count) = match r >> 61 {
+            0 => (u32::MAX, u32::MAX),
+            1 => (7, 0),
+            2 => (u32::MAX - 1, 5),
+            _ => ((r >> 8) as u32 % 4000, (r >> 32) as u32 % 4000),
+        };
+        let at = runs_at + run * RUN_LEN;
+        bytes[at..at + 4].copy_from_slice(&((r % (nlist + 3)) as u32).to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
+        bytes[at + 8..at + 12].copy_from_slice(&count.to_le_bytes());
+    }
+    for slot in 0..slots {
+        let r = random.next();
+        let list = if r >> 63 == 0 {
+            u16::MAX
+        } else {
+            (r % (nlist + 3)) as u16
+        };
+        bytes[lists_at + slot * 2..lists_at + slot * 2 + 2].copy_from_slice(&list.to_le_bytes());
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
 fn refusal(path: &Path, bytes: &[u8], layout: &IvfLayout, segment: &Segment) -> String {
     std::fs::write(path, bytes).unwrap();
-    match Runs::open(path, layout, segment) {
+    match Runs::open(path, layout, segment).and_then(|runs| runs.verify(layout, segment)) {
         Ok(_) => panic!("opened a bad runs table"),
         Err(VectorStoreError::OpenFailed { reason } | VectorStoreError::Corrupted { reason }) => {
             reason
@@ -203,6 +241,57 @@ fn a_damaged_or_foreign_table_is_refused() {
 }
 
 #[test]
+fn a_table_damaged_past_its_header_opens_and_fails_verification() {
+    let dir = TempDir::new("ivf_runs_lazy");
+    let (_, _, segment, layout) = fixture(&dir, 7);
+    let path = dir.join("seg.ivf.runs");
+    build_runs(&layout, &segment).unwrap().write(&path).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let runs_at = 64 + 8 * (segment.books().len() + 1);
+    let lists_at = good.len() - 4 - 2 * segment.slot_count() as usize;
+    let verified = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let runs = Runs::open(&path, &layout, &segment).unwrap();
+        match runs.verify(&layout, &segment) {
+            Err(VectorStoreError::Corrupted { reason }) => (runs, reason),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    let mut flipped = good.clone();
+    flipped[runs_at + 4] ^= 1;
+    let (_, reason) = verified(&flipped);
+    assert!(reason.contains("CRC"), "{reason}");
+
+    // The first run moved past the last list: read as it is, and outside.
+    let mut past = good.clone();
+    past[runs_at..runs_at + 4].copy_from_slice(&(NLIST as u32).to_le_bytes());
+    let (runs, reason) = verified(&resealed(past));
+    assert!(reason.contains("outside its list"), "{reason}");
+    let first = runs.all()[0];
+    assert_eq!(first.list, NLIST as u32);
+    assert!(!first.inside(&layout));
+    // Windows refuses to write a file still mapped.
+    drop(runs);
+
+    let mut nowhere = good.clone();
+    nowhere[lists_at..lists_at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+    let (runs, reason) = verified(&resealed(nowhere));
+    assert!(reason.contains("past"), "{reason}");
+    assert_eq!(runs.slot_list(0), usize::from(u16::MAX));
+    drop(runs);
+
+    std::fs::write(&path, &good).unwrap();
+    scramble(&path, 1);
+    let runs = Runs::open(&path, &layout, &segment).unwrap();
+    assert!(runs.verify(&layout, &segment).is_err());
+    for book in 0..runs.book_count() {
+        assert!(runs.runs_of(book).len() <= runs.run_count());
+    }
+    assert!(runs.all().iter().any(|run| !run.inside(&layout)));
+}
+
+#[test]
 fn an_index_whose_ids_are_not_the_slots_is_refused() {
     let dir = TempDir::new("ivf_runs_ids");
     let (_, index_path, segment, _) = fixture(&dir, 4);
@@ -264,7 +353,9 @@ fn a_table_opens_only_beside_the_bytes_and_the_index_it_was_built_from() {
         .write(&path)
         .unwrap();
     let bytes = std::fs::read(&path).unwrap();
-    assert!(Runs::open(&path, &layout_a, &segment_a).is_ok());
+    let opened = Runs::open(&path, &layout_a, &segment_a).unwrap();
+    opened.verify(&layout_a, &segment_a).unwrap();
+    drop(opened);
     let reason = refusal(&path, &bytes, &layout_a, &segment_b);
     assert!(reason.contains("other bytes"), "{reason}");
     let reason = refusal(&path, &bytes, &layout_b, &segment_a);

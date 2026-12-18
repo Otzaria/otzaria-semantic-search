@@ -167,8 +167,9 @@ pub fn install_ivf(
         let table = build_runs(&layout, segment)?;
         write_atomically(&runs, &table.to_bytes())
             .map_err(|error| full_or_io(error, &runs, 0, 0))?;
-        let count = Runs::open(&runs, &layout, segment)?.run_count() as u64;
-        Ok(count)
+        let table = Runs::open(&runs, &layout, segment)?;
+        table.verify(&layout, segment)?;
+        Ok(table.run_count() as u64)
     })();
     let count = match result {
         Ok(count) => count,

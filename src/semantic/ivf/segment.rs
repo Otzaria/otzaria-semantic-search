@@ -124,7 +124,8 @@ impl SegmentIvf {
     }
 
     /// The vectors with a record in `books` (indexes into the segment's books), each once
-    /// with its score, in no particular order. At most [`EXACT_FILTER_MAX`] of them are all
+    /// with its score, in no particular order — of a damaged runs table, those of its runs
+    /// that lie inside their lists. At most [`EXACT_FILTER_MAX`] of them are all
     /// scored. Past that, the filter is probed as the whole segment is: the [`NPROBE`]
     /// lists nearest the query among those holding any of its vectors, and in them only
     /// its vectors — a filter concentrated in a few lists far from the query still gets
@@ -136,15 +137,17 @@ impl SegmentIvf {
     ) -> Result<Vec<(u32, f32)>, VectorStoreError> {
         let query = self.vectors.index_query(query);
         let query = &*query;
+        let layout = self.vectors.layout();
         let mut runs = union(
             books
                 .iter()
                 .flat_map(|&book| self.vectors.runs().runs_of(book).iter().copied())
+                .filter(|run| run.inside(layout))
                 .collect(),
         );
         let admitted: usize = runs.iter().map(|run| run.count as usize).sum();
         if admitted > EXACT_FILTER_MAX {
-            let nlist = self.vectors.layout().nlist();
+            let nlist = layout.nlist();
             let mut reached = vec![false; nlist];
             for run in &runs {
                 reached[run.list as usize] = true;

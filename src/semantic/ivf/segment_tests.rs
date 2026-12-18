@@ -358,6 +358,33 @@ fn a_segment_with_no_index_has_none_and_a_broken_one_is_refused() {
     assert!(SegmentIvf::open_beside(&segment).unwrap().is_none());
 }
 
+#[test]
+fn a_damaged_runs_table_is_searched_without_a_panic() {
+    let dir = TempDir::new("ivf_segment_scrambled");
+    let (segment, ivf) = fixture(&dir);
+    let query = Random(21).unit(DIM);
+    let sound: Vec<(u32, f32)> = ivf.search(&query, 50).unwrap();
+    drop(ivf);
+    crate::semantic::ivf::runs::tests::scramble(&sidecar_paths(segment.path()).1, 4);
+    let ivf = SegmentIvf::open_beside(&segment).unwrap().unwrap();
+    assert!(ivf.vectors().verify(&segment).is_err());
+    // FAISS does not read the runs table.
+    assert_eq!(ivf.search(&query, 50).unwrap(), sound);
+    // A few books are scored exactly, all of them probed.
+    for books in [vec![0], vec![1, 3], (0..BOOKS).collect()] {
+        let found = ivf.search_books(&query, &books).unwrap();
+        let mut slots: Vec<u32> = found.iter().map(|&(slot, _)| slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), found.len());
+        assert!(slots.iter().all(|&slot| slot < segment.slot_count()));
+    }
+    let scorer = ivf.vectors().scorer(&query).unwrap();
+    for slot in 0..segment.slot_count() {
+        let _ = scorer.score(slot);
+    }
+}
+
 /// How many of the exact top `k` the IVF returns over `queries` random queries, of all.
 fn shared_best(
     views: &[ScanSegment<'_>],

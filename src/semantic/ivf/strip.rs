@@ -139,9 +139,11 @@ pub fn strip_beside(segment: &Segment, out_dir: &Path) -> Result<Stripped, Vecto
         place(&source_rotation, rotation)?;
     }
     runs.write(&runs_path)?;
-    IvfVectors::open_beside(&vectorless)?.ok_or_else(|| VectorStoreError::OpenFailed {
-        reason: format!("{} vanished as it was placed", index.display()),
-    })?;
+    IvfVectors::open_beside(&vectorless)?
+        .ok_or_else(|| VectorStoreError::OpenFailed {
+            reason: format!("{} vanished as it was placed", index.display()),
+        })?
+        .verify(&vectorless)?;
     Ok(Stripped {
         segment: written,
         runs: runs_path,

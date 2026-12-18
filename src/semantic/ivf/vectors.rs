@@ -127,7 +127,8 @@ impl IvfVectors {
     /// [`VectorStoreError::OpenFailed`] when the files are there but describe another
     /// segment or, for a vectorless segment, another index or rotation than the ones it
     /// names, or an index whose codes do not score alone; a rotation of another index;
-    /// whatever [`IvfLayout::open`] and [`Runs::open`] refuse.
+    /// whatever [`IvfLayout::open`] and [`Runs::open`] refuse. The runs table is not read
+    /// whole: [`Self::verify`] checks it.
     pub fn open_beside(segment: &Segment) -> Result<Option<Self>, VectorStoreError> {
         let (index, runs) = sidecar_paths(segment.path());
         if !index.exists() {
@@ -205,6 +206,16 @@ impl IvfVectors {
         }))
     }
 
+    /// Read the whole runs table and check it against the index and `segment`, the one it
+    /// opened beside ([`Runs::verify`]).
+    ///
+    /// # Errors
+    ///
+    /// [`VectorStoreError::Corrupted`] naming what is wrong.
+    pub fn verify(&self, segment: &Segment) -> Result<(), VectorStoreError> {
+        self.runs.verify(&self.layout, segment)
+    }
+
     /// Whether the index holds its vectors rotated, and queries are rotated to match.
     pub fn rotated(&self) -> bool {
         self.rotation.is_some()
@@ -244,13 +255,23 @@ impl IvfVectors {
     /// # Errors
     ///
     /// [`VectorStoreError::Corrupted`] when the list the runs table names does not hold
-    /// the slot — an index whose ids are not what the table was built from.
+    /// the slot — an index whose ids are not what the table was built from, or a damaged
+    /// table naming no list at all.
     ///
     /// # Panics
     ///
     /// When `slot` is not one of the segment's.
     pub fn locate(&self, slot: u32) -> Result<(usize, usize), VectorStoreError> {
         let list = self.runs.slot_list(slot);
+        if list >= self.layout.nlist() {
+            return Err(VectorStoreError::Corrupted {
+                reason: format!(
+                    "IVF index {}: its runs table places slot {slot} in list {list}, past its {}",
+                    self.layout.path().display(),
+                    self.layout.nlist()
+                ),
+            });
+        }
         let ids = self.layout.ids(list);
         let wanted = i64::from(slot);
         let (mut low, mut high) = (0, ids.len());

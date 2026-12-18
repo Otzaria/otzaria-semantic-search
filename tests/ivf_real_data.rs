@@ -153,6 +153,9 @@ fn a_real_index_reads_scores_and_maps_as_faiss_does() {
     let started = Instant::now();
     let opened = Runs::open(&path, &layout, &segment).unwrap();
     let open = started.elapsed();
+    let started = Instant::now();
+    opened.verify(&layout, &segment).unwrap();
+    let verify = started.elapsed();
     assert_eq!(opened.all(), runs.all());
     let covered: u64 = runs.all().iter().map(|r| u64::from(r.count)).sum();
     let records = u64::from(segment.slot_count()) + u64::from(segment.extra_count());
@@ -170,8 +173,8 @@ fn a_real_index_reads_scores_and_maps_as_faiss_does() {
         distinct += u64::from(book.slots.end - book.slots.start) + outside.len() as u64;
     }
     println!(
-        "runs: {} books, {} runs, {} bytes, built in {build:?}, opened and checked in \
-         {open:?}; they cover {covered} slots for {records} records ({} slots a book reaches \
+        "runs: {} books, {} runs, {} bytes, built in {build:?}, opened in {open:?}, \
+         verified in {verify:?}; they cover {covered} slots for {records} records ({} slots a book reaches \
          twice)",
         runs.book_count(),
         runs.run_count(),

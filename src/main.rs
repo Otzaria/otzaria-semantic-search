@@ -468,6 +468,7 @@ fn run_ivf_runs(args: &[String]) {
     runs.write(&out)
         .unwrap_or_else(|error| exit_with("The runs table could not be written", error));
     Runs::open(&out, &layout, &segment)
+        .and_then(|written| written.verify(&layout, &segment))
         .unwrap_or_else(|error| exit_with("The runs table did not read back", error));
     let size = std::fs::metadata(&out).map_or(0, |meta| meta.len());
     println!("=== IVF runs table ===");

@@ -38,6 +38,12 @@
 //! book reaches twice — an extra of the book naming one of its own slots — is in one run
 //! once. Foreign records have no slot in this segment and no run. Version 1 bound neither
 //! the segment's bytes nor the index, and had no slots' lists; it is refused.
+//!
+//! Opening reads the header and the book starts, not the runs or the slots' lists: their CRC
+//! and their agreement with the index and the segment are [`Runs::verify`]'s, run where a
+//! table is built, installed, carried over or scrubbed. So a reader takes no run on trust —
+//! one outside its list is skipped ([`Run::inside`]), a slot naming no list is not found —
+//! and a damaged table gives wrong results, never a panic.
 
 use crate::errors::VectorStoreError;
 use crate::semantic::ivf::layout::IvfLayout;
@@ -67,6 +73,16 @@ pub struct Run {
     pub count: u32,
 }
 
+impl Run {
+    /// Whether the run holds a vector and lies inside its list of `layout`.
+    pub fn inside(&self, layout: &IvfLayout) -> bool {
+        (self.list as usize) < layout.nlist()
+            && self.count > 0
+            && u64::from(self.offset) + u64::from(self.count)
+                <= (layout.list_len(self.list as usize) as u64).min(u64::from(u32::MAX))
+    }
+}
+
 enum Store {
     Owned {
         runs: Box<[Run]>,
@@ -74,6 +90,7 @@ enum Store {
     },
     /// The file, its runs from byte `at` and its slots' lists after them.
     Mapped {
+        path: std::path::PathBuf,
         map: Mmap,
         at: usize,
         count: usize,
@@ -127,7 +144,8 @@ impl Runs {
         self.slot_count
     }
 
-    /// The list holding `slot`.
+    /// The list holding `slot`, as the table says: past the index's lists in a table not
+    /// verified.
     ///
     /// # Panics
     ///
@@ -151,13 +169,15 @@ impl Runs {
                 let bytes = &map[*at..*at + count * RUN_LEN];
                 // SAFETY: `Run` is three `u32`s with no padding, for which every bit pattern
                 // is a value; `open` refuses a big-endian host and checked that `at` is
-                // 4-aligned in a page-aligned mapping and that `count` runs fit.
+                // 4-aligned in a page-aligned mapping and that `count` runs fit. What the runs
+                // say is not checked: readers skip those outside their lists.
                 unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<Run>(), *count) }
             }
         }
     }
 
-    /// Book `book`'s runs, sorted by `(list, offset)`.
+    /// Book `book`'s runs, sorted by `(list, offset)` in a sound table; any of them may be
+    /// outside its list in one not verified.
     ///
     /// # Panics
     ///
@@ -168,16 +188,19 @@ impl Runs {
         &self.all()[start..end]
     }
 
+    /// How long the file is.
+    pub fn file_len(&self) -> u64 {
+        (HEADER_LEN
+            + self.book_start.len() * 8
+            + self.run_count() * RUN_LEN
+            + self.slot_count as usize * 2
+            + 4) as u64
+    }
+
     /// The file's bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let runs = self.all();
-        let mut out = Vec::with_capacity(
-            HEADER_LEN
-                + self.book_start.len() * 8
-                + runs.len() * RUN_LEN
-                + self.slot_count as usize * 2
-                + 4,
-        );
+        let mut out = Vec::with_capacity(self.file_len() as usize);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&(self.book_count() as u32).to_le_bytes());
@@ -215,11 +238,10 @@ impl Runs {
         })
     }
 
-    /// Map the table at `path` and check it against the index and segment it describes:
-    /// its CRC, its counts, the index's head, a `book_start` that rises from 0 to the run
-    /// count, every run inside its list, each book's sorted with touching runs merged,
-    /// covering no more than the book's records, and slots' lists that fill each list to
-    /// its length.
+    /// Map the table at `path` and check its header against the index and segment it
+    /// describes: version, counts, lengths, the bindings and a `book_start` that rises from
+    /// 0 to the run count. The runs and the slots' lists are not read: [`Self::verify`]
+    /// checks them.
     ///
     /// # Errors
     ///
@@ -259,10 +281,6 @@ impl Runs {
         }
         if map.len() < HEADER_LEN + 8 + 4 {
             return Err(corrupted("not a runs table".to_string()));
-        }
-        let crc_at = map.len() - 4;
-        if u32_at(&map, crc_at) != crc32fast::hash(&map[..crc_at]) {
-            return Err(corrupted("its CRC does not match".to_string()));
         }
         let book_count = u32_at(&map, 12) as usize;
         let run_count = u64::from_le_bytes(map[16..24].try_into().expect("eight bytes"));
@@ -326,7 +344,7 @@ impl Runs {
                 "its runs are not aligned in memory".to_string(),
             ));
         }
-        let runs = Self {
+        Ok(Self {
             segment_id,
             segment_crc,
             index_crc,
@@ -334,14 +352,38 @@ impl Runs {
             slot_count: slot_count as u32,
             book_start,
             store: Store::Mapped {
+                path: path.to_path_buf(),
                 map,
                 at: runs_at,
                 count: run_count as usize,
                 lists_at: lists_at.expect("checked with the file's length"),
             },
+        })
+    }
+
+    /// Read the whole table and check what [`Self::open`] leaves out: the file's CRC, every
+    /// run inside its list, each book's sorted with touching runs merged, covering no more
+    /// than the book's records, and slots' lists that fill each list to its length. For
+    /// `layout` and `segment`, the ones the table opened against.
+    ///
+    /// # Errors
+    ///
+    /// [`VectorStoreError::Corrupted`] naming what is wrong.
+    pub fn verify(&self, layout: &IvfLayout, segment: &Segment) -> Result<(), VectorStoreError> {
+        let what = match &self.store {
+            Store::Mapped { path, .. } => format!("runs table {}", path.display()),
+            Store::Owned { .. } => "runs table".to_string(),
         };
-        runs.check(layout, segment).map_err(corrupted)?;
-        Ok(runs)
+        let corrupted = |reason: String| VectorStoreError::Corrupted {
+            reason: format!("{what}: {reason}"),
+        };
+        if let Store::Mapped { map, .. } = &self.store {
+            let crc_at = map.len() - 4;
+            if u32_at(map, crc_at) != crc32fast::hash(&map[..crc_at]) {
+                return Err(corrupted("its CRC does not match".to_string()));
+            }
+        }
+        self.check(layout, segment).map_err(corrupted)
     }
 
     fn check(&self, layout: &IvfLayout, segment: &Segment) -> Result<(), String> {
@@ -349,11 +391,7 @@ impl Runs {
             let runs = self.runs_of(index);
             let mut covered = 0u64;
             for (i, run) in runs.iter().enumerate() {
-                if run.list >= self.nlist
-                    || run.count == 0
-                    || u64::from(run.offset) + u64::from(run.count)
-                        > layout.list_len(run.list as usize) as u64
-                {
+                if !run.inside(layout) {
                     return Err(format!(
                         "book {index}'s run {run:?} is empty or outside its list"
                     ));
@@ -624,4 +662,4 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
 
 #[cfg(test)]
 #[path = "runs_tests.rs"]
-mod tests;
+pub(crate) mod tests;

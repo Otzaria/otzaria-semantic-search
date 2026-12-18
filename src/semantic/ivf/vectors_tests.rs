@@ -98,6 +98,38 @@ fn a_slot_its_list_does_not_hold_is_corruption() {
 }
 
 #[test]
+fn a_damaged_runs_table_opens_finds_no_slot_it_misplaces_and_fails_verification() {
+    let dir = TempDir::new("ivf_vectors_scrambled");
+    let segment = fixture(&dir, "seg", 4);
+    let (_, runs_path) = sidecar_paths(segment.path());
+    crate::semantic::ivf::runs::tests::scramble(&runs_path, 9);
+    let vectors = IvfVectors::open_beside(&segment).unwrap().unwrap();
+    let query = Random(5).unit(DIM);
+    let scorer = vectors.scorer(&query).unwrap();
+    let mut decoded = vec![0f32; DIM];
+    let mut nowhere = 0;
+    for slot in 0..segment.slot_count() {
+        let located = vectors.locate(slot);
+        assert_eq!(located.is_ok(), scorer.score(slot).is_ok());
+        assert_eq!(located.is_ok(), vectors.decode(slot, &mut decoded).is_ok());
+        match located {
+            Ok((list, offset)) => {
+                assert_eq!(vectors.layout().ids(list).get(offset), i64::from(slot))
+            }
+            Err(VectorStoreError::Corrupted { reason }) => {
+                nowhere += usize::from(reason.contains("past its"));
+            }
+            Err(other) => panic!("{other}"),
+        }
+    }
+    assert!(nowhere > 0);
+    match vectors.verify(&segment) {
+        Err(VectorStoreError::Corrupted { reason }) => assert!(reason.contains("runs table")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_stripped_segment_opens_against_its_own_index_alone() {
     let dir = TempDir::new("ivf_strip");
     let segment = fixture(&dir, "seg", 5);

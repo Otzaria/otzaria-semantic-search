@@ -134,11 +134,11 @@ pub fn lists(
         .collect()
 }
 
-/// The codes of `runs`, and their ids when `ids`.
+/// The codes of `runs`, and their ids when `ids`. Runs outside their lists are passed over.
 pub fn runs(layout: &IvfLayout, runs: &[Run], ids: bool) -> Vec<Range<usize>> {
     let size = layout.code_size();
     let mut out = Vec::with_capacity(runs.len() * if ids { 2 } else { 1 });
-    for run in runs {
+    for run in runs.iter().filter(|run| run.inside(layout)) {
         let (list, offset, count) = (run.list as usize, run.offset as usize, run.count as usize);
         let codes = layout.codes_range(list).start + offset * size;
         out.push(codes..codes + count * size);
