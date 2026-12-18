@@ -1013,7 +1013,18 @@ fn an_alias_row_exists_in_format_3_only() {
         .unwrap();
     assert!(refused.to_string().contains("format 3"), "{refused}");
 
-    // A format-2 row that claims the role. Open reads OCCURRENCES before any block CRC.
+    // A format-2 row that claims the role, under block CRCs that match it: open reads no
+    // occurrence, and verification refuses it.
+    let refusal = |path: &Path, bytes: &mut Vec<u8>| {
+        super::testing::reseal(bytes);
+        std::fs::write(path, &bytes).unwrap();
+        let segment = open(path);
+        assert!(segment.occurrences().count() <= 2);
+        match segment.verify_blocks(&CancellationToken::new(), |_| {}) {
+            Err(VectorStoreError::Corrupted { reason }) => reason,
+            other => panic!("expected a corrupted occurrence, got {other:?}"),
+        }
+    };
     let mut builder = SegmentBuilder::new(
         spec(PackageKind::Base, 0, 30),
         Codec::i8_sym_vec(DIM).unwrap(),
@@ -1028,19 +1039,16 @@ fn an_alias_row_exists_in_format_3_only() {
     let mut bytes = std::fs::read(&plain).unwrap();
     let row = entry.offset as usize;
     bytes[row + 41] = ROLE_ALIAS;
-    std::fs::write(&plain, &bytes).unwrap();
-    assert!(corrupted(Segment::open(&plain)).contains("unknown role"));
+    assert!(refusal(&plain, &mut bytes).contains("unknown role"));
     // Nor is a window byte of 255 an alias, in either format: it is refused.
     bytes[row + 41] = 0;
     bytes[row + 40] = ALIAS_WINDOW;
-    std::fs::write(&plain, &bytes).unwrap();
-    assert!(corrupted(Segment::open(&plain)).contains("unknown role"));
+    assert!(refusal(&plain, &mut bytes).contains("unknown role"));
     drop(segment);
     let mut bytes = std::fs::read(&path).unwrap();
     let entry = section(&segment_header(&path), SectionKind::Occurrences);
     bytes[entry.offset as usize + 24] = ALIAS_WINDOW;
-    std::fs::write(&path, &bytes).unwrap();
-    assert!(corrupted(Segment::open(&path)).contains("unknown role"));
+    assert!(refusal(&path, &mut bytes).contains("unknown role"));
 }
 
 fn binding() -> super::format::IvfBinding {

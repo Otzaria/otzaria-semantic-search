@@ -6,8 +6,10 @@
 //! file of exactly the length they add up to, and of kinds this build knows when they are
 //! critical; a CRC over every small section; and the invariants of the book table — slot,
 //! extra and foreign ranges that tile their sections. About 5 MB of a full base is read to
-//! do it. The block-summed sections — keys, hints, vectors — are only mapped;
-//! [`Segment::verify_blocks`] reads and checks them, once at install and on demand after.
+//! do it. The block-summed sections — keys, hints, vectors, occurrences — are only mapped;
+//! [`Segment::verify_blocks`] reads and checks them, and every occurrence row, once at
+//! install and on demand after. Until then a reader skips an occurrence that names a book
+//! or hint the segment lacks.
 //!
 //! Nothing is copied into the heap but the book table, so the vectors of an open set are
 //! file-backed pages the operating system can share and reclaim.
@@ -398,25 +400,6 @@ impl Segment {
             return Err("OCCURRENCES must be critical and block-summed".to_string());
         }
         let key_len = key_len(header.format_version);
-        if let Some(entry) = sections.get(&SectionKind::Occurrences) {
-            let row_len = occurrence_len(header.format_version);
-            // Format 3 gives the first reserved byte a role: an alias, of window 0.
-            let aliases = header.format_version >= super::format::SEGMENT_FORMAT_V3;
-            // Window 255 is only ever an alias's role, never a window byte.
-            let sound = |row: &[u8]| match row[row_len - 3..] {
-                _ if row[row_len - 4] == super::occurrence::ALIAS_WINDOW => false,
-                [0, 0, 0] => true,
-                [role, 0, 0] => {
-                    aliases && role == super::occurrence::ROLE_ALIAS && row[row_len - 4] == 0
-                }
-                _ => false,
-            };
-            if !map[range(entry)].chunks_exact(row_len).all(sound) {
-                return Err(
-                    "an occurrence has nonzero reserved bytes or an unknown role".to_string(),
-                );
-            }
-        }
         if sections.get(&SectionKind::BookHashes).is_some_and(|entry| {
             entry.elem_count != u64::from(header.book_count)
                 || !entry.is_critical()
@@ -543,19 +526,6 @@ impl Segment {
             map,
         };
         segment.check_records()?;
-        let mut last = None;
-        for occurrence in segment.occurrences() {
-            if occurrence.book as usize >= segment.books.len() || occurrence.hint > HINT_MASK {
-                return Err("an occurrence names an invalid book or hint".to_string());
-            }
-            if occurrence.window == 0 && occurrence.anchor != occurrence.key {
-                return Err("a first-window occurrence must name its own anchor".to_string());
-            }
-            if last.is_some_and(|last| last >= occurrence) {
-                return Err("occurrences must ascend strictly".to_string());
-            }
-            last = Some(occurrence);
-        }
         Ok(segment)
     }
 
@@ -614,9 +584,10 @@ impl Segment {
         Ok(())
     }
 
-    /// Read every block-summed section and compare each 1 MiB block with its CRC: the
-    /// check [`Self::open`] leaves out, run at install and by a scrub. `progress` hears the
-    /// bytes checked after each block; `cancel` is looked at before each one.
+    /// Read every block-summed section and compare each 1 MiB block with its CRC, then check
+    /// every occurrence row: the checks [`Self::open`] leaves out, run at install and by a
+    /// scrub. `progress` hears the bytes checked after each block; `cancel` is looked at
+    /// before each one.
     pub fn verify_blocks(
         &self,
         cancel: &CancellationToken,
@@ -645,7 +616,57 @@ impl Segment {
                 progress(block.len() as u64);
             }
         }
-        Ok(())
+        self.check_occurrences(cancel)
+    }
+
+    /// Every OCCURRENCES row: zero reserved bytes and a known role, a book and hint that
+    /// exist, a first window that is its own anchor, and rows ascending strictly. Split
+    /// across threads: a full base holds millions of rows.
+    fn check_occurrences(&self, cancel: &CancellationToken) -> Result<(), VectorStoreError> {
+        const MIN_ROWS_PER_THREAD: usize = 1 << 18;
+        let Some(section) = &self.occurrences else {
+            return Ok(());
+        };
+        let rows = &self.map[section.clone()];
+        let row_len = occurrence_len(self.header.format_version);
+        let count = rows.len() / row_len;
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(count.div_ceil(MIN_ROWS_PER_THREAD))
+            .max(1);
+        let per_thread = count.div_ceil(threads);
+        let rule = OccurrenceRule {
+            row_len,
+            key_len: self.key_len,
+            aliases: self.header.format_version >= super::format::SEGMENT_FORMAT_V3,
+            books: self.books.len(),
+        };
+        let faults: Vec<Result<(), &'static str>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|part| {
+                    let span = part * per_thread..((part + 1) * per_thread).min(count);
+                    scope.spawn(move || rule.check(rows, span, cancel))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("an occurrence check panicked"))
+                .collect()
+        });
+        if cancel.is_cancelled() {
+            return Err(VectorStoreError::Cancelled);
+        }
+        faults
+            .into_iter()
+            .collect::<Result<(), _>>()
+            .map_err(|reason| VectorStoreError::Corrupted {
+                reason: format!("segment {}: {reason}", self.path.display()),
+            })
+    }
+
+    /// Whether a reader may use an occurrence: its book and hint exist.
+    fn usable(&self, occurrence: &super::occurrence::Occurrence) -> bool {
+        (occurrence.book as usize) < self.books.len() && occurrence.hint <= HINT_MASK
     }
 
     pub fn path(&self) -> &Path {
@@ -883,9 +904,12 @@ impl Segment {
             .map_or(&[][..], |range| &self.map[range.clone()])
             .chunks_exact(occurrence_len(self.header.format_version))
             .map(move |row| super::occurrence::Occurrence::decode_with(row, key_len))
+            .filter(|occurrence| self.usable(occurrence))
     }
 
     /// A complete snapshot for this key, or None when this segment does not update it.
+    /// Rows naming a book or hint the segment lacks are skipped, and a key left with none is
+    /// not updated.
     pub fn key_occurrences(
         &self,
         key: ChunkKey,
@@ -902,10 +926,18 @@ impl Segment {
         let row_len = occurrence_len(self.header.format_version);
         let row = move |index: usize| &bytes[index * row_len..(index + 1) * row_len];
         let count = bytes.len() / row_len;
-        let rows = equal_range(count, |index| &row(index)[..key_len], &key.0[..key_len]);
-        (!rows.is_empty()).then(move || {
-            rows.map(move |index| super::occurrence::Occurrence::decode_with(row(index), key_len))
-        })
+        let wanted = key.0;
+        let range = equal_range(count, |index| &row(index)[..key_len], &wanted[..key_len]);
+        // Rows out of order can put another key's rows inside the range.
+        let rows = move || {
+            range
+                .clone()
+                .map(move |index| super::occurrence::Occurrence::decode_with(row(index), key_len))
+                .filter(move |occurrence| {
+                    occurrence.key.0[..key_len] == wanted[..key_len] && self.usable(occurrence)
+                })
+        };
+        rows().next().is_some().then(rows)
     }
 
     pub fn slot_window(&self, slot: u32) -> u8 {
@@ -969,6 +1001,63 @@ impl Segment {
     /// Tombstone `index`, in key order.
     pub fn tombstone(&self, index: u32) -> ChunkKey {
         self.key_at(self.tombstones.start + index as usize * self.key_len)
+    }
+}
+
+/// What [`Segment::verify_blocks`] holds each OCCURRENCES row to.
+#[derive(Clone, Copy)]
+struct OccurrenceRule {
+    row_len: usize,
+    key_len: usize,
+    /// Format 3 gives the first reserved byte a role: an alias, of window 0.
+    aliases: bool,
+    books: usize,
+}
+
+impl OccurrenceRule {
+    /// Rows `span` of `rows`, each against the one before it. Stops early, finding nothing,
+    /// once `cancel` is cancelled.
+    fn check(
+        self,
+        rows: &[u8],
+        span: Range<usize>,
+        cancel: &CancellationToken,
+    ) -> Result<(), &'static str> {
+        use super::occurrence::{Occurrence, ALIAS_WINDOW, ROLE_ALIAS};
+        let row_len = self.row_len;
+        let row = |index: usize| &rows[index * row_len..(index + 1) * row_len];
+        let mut last = span
+            .start
+            .checked_sub(1)
+            .map(|index| Occurrence::decode_with(row(index), self.key_len));
+        for index in span {
+            if index % (1 << 16) == 0 && cancel.is_cancelled() {
+                return Ok(());
+            }
+            let bytes = row(index);
+            // Window 255 is only ever an alias's role, never a window byte.
+            let sound = match bytes[row_len - 3..] {
+                _ if bytes[row_len - 4] == ALIAS_WINDOW => false,
+                [0, 0, 0] => true,
+                [role, 0, 0] => self.aliases && role == ROLE_ALIAS && bytes[row_len - 4] == 0,
+                _ => false,
+            };
+            if !sound {
+                return Err("an occurrence has nonzero reserved bytes or an unknown role");
+            }
+            let occurrence = Occurrence::decode_with(bytes, self.key_len);
+            if occurrence.book as usize >= self.books || occurrence.hint > HINT_MASK {
+                return Err("an occurrence names an invalid book or hint");
+            }
+            if occurrence.window == 0 && occurrence.anchor != occurrence.key {
+                return Err("a first-window occurrence must name its own anchor");
+            }
+            if last.is_some_and(|last| last >= occurrence) {
+                return Err("occurrences must ascend strictly");
+            }
+            last = Some(occurrence);
+        }
+        Ok(())
     }
 }
 

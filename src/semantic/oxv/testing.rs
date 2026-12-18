@@ -180,3 +180,25 @@ pub(crate) fn random_books(
         })
         .collect()
 }
+
+/// Recompute the block CRCs of a segment's bytes, and BLOCK_CRCS's own CRC in the header,
+/// after a test edits a block-summed section: what is left wrong is only what it edited.
+pub(crate) fn reseal(bytes: &mut [u8]) {
+    use crate::semantic::oxv::format::{Header, SectionKind, BLOCK_SIZE, HEADER_LEN};
+    let mut header = Header::decode(bytes).unwrap();
+    let crcs: Vec<u8> = header
+        .sections
+        .iter()
+        .filter(|entry| entry.is_blocksummed())
+        .flat_map(|entry| bytes[entry.offset as usize..entry.end() as usize].chunks(BLOCK_SIZE))
+        .flat_map(|block| crc32fast::hash(block).to_le_bytes())
+        .collect();
+    let entry = header
+        .sections
+        .iter_mut()
+        .find(|entry| entry.kind == SectionKind::BlockCrcs.code())
+        .unwrap();
+    bytes[entry.offset as usize..entry.end() as usize].copy_from_slice(&crcs);
+    entry.crc32 = crc32fast::hash(&crcs);
+    bytes[..HEADER_LEN].copy_from_slice(&header.encode());
+}
