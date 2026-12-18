@@ -40,8 +40,10 @@ fn fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
         .flat_map(|slot| {
             segment
                 .vector(slot)
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect::<Vec<_>>()
         })
         .collect();

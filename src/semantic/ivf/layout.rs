@@ -326,8 +326,10 @@ impl IvfLayout {
             ));
         }
         let floats: Vec<f32> = map[ranges]
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().expect("four bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         if floats.iter().any(|x| !x.is_finite()) {
             return corrupt("the scalar quantizer's ranges are not all finite");
@@ -362,8 +364,8 @@ impl IvfLayout {
                 if count != nlist {
                     return corrupt(format!("{count} list sizes for {nlist} lists"));
                 }
-                for (size, bytes) in sizes.iter_mut().zip(map[range].chunks_exact(8)) {
-                    *size = u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
+                for (size, bytes) in sizes.iter_mut().zip(map[range].as_chunks::<8>().0) {
+                    *size = u64::from_le_bytes(*bytes);
                 }
             }
             b"sprs" => {
@@ -372,7 +374,7 @@ impl IvfLayout {
                     return corrupt(format!("{count} sparse list-size values, an odd count"));
                 }
                 let mut previous: Option<u64> = None;
-                for pair in map[range].chunks_exact(16) {
+                for pair in map[range].as_chunks::<16>().0 {
                     let list = u64::from_le_bytes(pair[..8].try_into().expect("eight bytes"));
                     let size = u64::from_le_bytes(pair[8..].try_into().expect("eight bytes"));
                     // FAISS writes the non-empty lists in order; anything else is not its file.
@@ -514,8 +516,10 @@ impl IvfLayout {
     /// List `list`'s centroid.
     pub fn centroid(&self, list: usize) -> Vec<f32> {
         self.centroid_bytes(list)
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().expect("four bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect()
     }
 

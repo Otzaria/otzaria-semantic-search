@@ -284,8 +284,10 @@ fn the_real_index_answers_as_python_faiss() {
     );
     let raw = std::fs::read(var("OTZARIA_IVF_REAL_QUERIES")).unwrap();
     let queries: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     let reference: serde_json::Value =
         serde_json::from_slice(&std::fs::read(var("OTZARIA_IVF_REAL_REFERENCE")).unwrap()).unwrap();
