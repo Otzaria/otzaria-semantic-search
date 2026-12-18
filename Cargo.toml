@@ -18,6 +18,11 @@ path = "src/main.rs"
 [features]
 default = []
 
+# The IVF index (`semantic::ivf`): searches through a statically linked FAISS, found at
+# build time under `OTZARIA_FAISS_DIR` (see `tools/faiss/`). Non-default: without it the
+# crate links no native code and every search is the exact scan.
+faiss-ivf = []
+
 # Deterministic hash-based stand-in. NOT a semantic model; non-default so a release
 # build fails with `BackendUnavailable` instead of serving fake vectors.
 mock-embedding = []
