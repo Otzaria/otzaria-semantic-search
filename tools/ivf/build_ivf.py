@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Build the IVF sidecar of one OXV vector segment: `<id>.oxv` -> `<id>.ivf.faiss` + `<id>.ivf.json`.
+"""Build the IVF sidecar of one OXV vector segment: `<id>.oxv` -> `<id>.ivf.faiss` + `<id>.ivf.json`
+(+ `<id>.ivf.rot` with --rotate).
 
 The index is `IndexIVFScalarQuantizer(IndexFlatIP(d), d, nlist, QT_8bit, METRIC_INNER_PRODUCT)`
 with residual encoding, one entry per slot, id = slot, added in ascending slot order so ids
 ascend inside every inverted list (clients rely on that). Clients map it with
 `IO_FLAG_MMAP_IFC`.
+
+With --rotate the index holds R·x for a seeded random orthogonal R, which spreads every
+vector's energy evenly over the dimensions the scalar quantizer codes one by one. Inner
+products are unchanged; clients rotate the query with the R stored in `<id>.ivf.rot`, whose
+header names the CRC-32 of the index's centroids so a stale file is refused.
 
 Vectors come from exactly one source:
   --warehouse DIR   production: the build machine's original f32 vectors, by slot key
@@ -33,7 +39,7 @@ import numpy as np
 
 FAISS_VERSION = "1.16.1"
 TOOL = "otzaria-ivf-build"
-TOOL_VERSION = 1
+TOOL_VERSION = 2
 
 # OXV layout, from src/semantic/oxv/format.rs.
 MAGIC = b"OXVSEG\r\n"
@@ -78,6 +84,9 @@ NORM_TOLERANCE = 1e-3
 NPROBE = 64  # the shipped search width; FAISS stores it in the file
 DEFAULT_SEED = 1234  # ClusteringParameters' default seed
 CHUNK = 1 << 18
+ROT_MAGIC = b"OXVROT01"
+ROT_HEADER = struct.Struct("<8sIIQ")  # magic, d, nlist, CRC-32 of the centroids' f32 bytes
+RANGES = ("minmax", "optim", "quantiles", "meanstd")
 
 
 class BuildError(Exception):
@@ -420,10 +429,52 @@ def require_faiss():
     return faiss
 
 
-def new_index(faiss, d: int, nlist: int):
+def new_index(faiss, d: int, nlist: int, value_range: tuple[str, float] = ("minmax", 0.0)):
     quantizer = faiss.IndexFlatIP(d)
-    return faiss.IndexIVFScalarQuantizer(quantizer, d, nlist, faiss.ScalarQuantizer.QT_8bit,
-                                         faiss.METRIC_INNER_PRODUCT)
+    index = faiss.IndexIVFScalarQuantizer(quantizer, d, nlist, faiss.ScalarQuantizer.QT_8bit,
+                                          faiss.METRIC_INNER_PRODUCT)
+    index.sq.rangestat = getattr(faiss.ScalarQuantizer, "RS_" + value_range[0])
+    index.sq.rangestat_arg = value_range[1]
+    return index
+
+
+def rotation(seed: int, d: int) -> np.ndarray:
+    q, r = np.linalg.qr(np.random.default_rng(seed).standard_normal((d, d)))
+    return np.ascontiguousarray((q * np.sign(np.diag(r))).astype(np.float32))
+
+
+def centroid_crc(faiss, index) -> int:
+    flat = faiss.downcast_index(index.quantizer)
+    return zlib.crc32(faiss.vector_to_array(flat.codes).tobytes())
+
+
+def rot_path(index_path: Path) -> Path:
+    return index_path.with_name(index_path.name.removesuffix(".faiss") + ".rot")
+
+
+def write_rot(path: Path, matrix: np.ndarray, nlist: int, crc: int) -> None:
+    d = matrix.shape[0]
+    with open(path, "wb") as out:
+        out.write(ROT_HEADER.pack(ROT_MAGIC, d, nlist, crc))
+        out.write(matrix.astype("<f4").tobytes())
+
+
+def read_rot(path: Path, d: int) -> tuple[np.ndarray, int, int]:
+    raw = path.read_bytes()
+    magic, dim, nlist, crc = ROT_HEADER.unpack_from(raw)
+    if magic != ROT_MAGIC or dim != d or len(raw) != ROT_HEADER.size + 4 * d * d:
+        raise BuildError(f"{path}: not a {d}-dimensional rotation")
+    return np.frombuffer(raw, "<f4", offset=ROT_HEADER.size).reshape(d, d).copy(), nlist, crc
+
+
+def parse_range(text: str) -> tuple[str, float]:
+    name, _, arg = text.partition(":")
+    if name not in RANGES:
+        raise argparse.ArgumentTypeError(f"{text}: one of {', '.join(RANGES)}, optionally :ARG")
+    try:
+        return name, float(arg) if arg else 0.0
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{text}: ARG is a number") from error
 
 
 def from_base(faiss, base_path: Path, d: int, nlist: int | None):
@@ -442,7 +493,12 @@ def from_base(faiss, base_path: Path, d: int, nlist: int | None):
     index.quantizer.add(faiss.downcast_index(base.quantizer).reconstruct_n(0, base.nlist))
     faiss.copy_array_to_vector(faiss.vector_to_array(base.sq.trained), index.sq.trained)
     index.is_trained = True
-    return index
+    matrix = None
+    if rot_path(base_path).exists():
+        matrix, rot_nlist, crc = read_rot(rot_path(base_path), d)
+        if rot_nlist != base.nlist or crc != centroid_crc(faiss, base):
+            raise BuildError(f"{rot_path(base_path)} belongs to another index")
+    return index, matrix
 
 
 def list_ids(faiss, index) -> list[np.ndarray]:
@@ -492,7 +548,8 @@ def build(args) -> dict:
     out_dir = args.out_dir or args.segment.parent
     out_index = out_dir / f"{stem}.ivf.faiss"
     out_json = out_dir / f"{stem}.ivf.json"
-    if not args.force and (out_index.exists() or out_json.exists()):
+    out_rot = rot_path(out_index)
+    if not args.force and (out_index.exists() or out_json.exists() or out_rot.exists()):
         raise BuildError(f"{out_index} or {out_json} exists (--force replaces them)")
     if segment.kind == "delta" and args.base_index is None:
         log("warning: a delta segment without --base-index trains on its own vectors")
@@ -518,8 +575,11 @@ def build(args) -> dict:
     log(f"checked {blocks} block CRCs, vector source {source.name} ({timings['open_s']:.1f}s)")
 
     train_info: dict = {}
+    matrix = None
     if args.base_index:
-        index = from_base(faiss, args.base_index, d, args.nlist)
+        if args.rotate is not None:
+            raise BuildError("--rotate with --base-index: a delta takes its base's rotation")
+        index, matrix = from_base(faiss, args.base_index, d, args.nlist)
         nlist = index.nlist
         hashes["base_index"] = sha256_file(args.base_index)
         train_info = {"trained": False, "base_index": str(args.base_index)}
@@ -528,13 +588,17 @@ def build(args) -> dict:
         nlist = args.nlist or default_nlist(n)
         if nlist > n:
             raise BuildError(f"nlist {nlist} exceeds the {n} slots it would be trained on")
-        index = new_index(faiss, d, nlist)
+        index = new_index(faiss, d, nlist, args.range)
         index.cp.seed = args.seed
+        if args.rotate is not None:
+            matrix = rotation(args.rotate, d)
         sample_size = min(n, index.cp.max_points_per_centroid * nlist)
         rng = np.random.default_rng(args.seed)
         sample = np.arange(n) if sample_size == n else np.sort(rng.choice(n, sample_size, replace=False))
         t = time.time()
         xt = source.rows(sample)
+        if matrix is not None:
+            xt = np.ascontiguousarray(xt @ matrix.T)
         timings["train_sample_s"] = time.time() - t
         t = time.time()
         index.train(xt)
@@ -550,6 +614,8 @@ def build(args) -> dict:
         def rows(start):
             began = time.time()
             x = source.rows(slice(start, min(start + args.chunk, n)))
+            if matrix is not None:
+                x = np.ascontiguousarray(x @ matrix.T)
             return x, time.time() - began
         pending = pool.submit(rows, 0)
         for start in range(0, n, args.chunk):
@@ -572,11 +638,20 @@ def build(args) -> dict:
     t = time.time()
     faiss.write_index(index, str(partial))
     timings["write_s"] = time.time() - t
+    crc = centroid_crc(faiss, index)
     del index
     t = time.time()
     sizes = check_written(faiss, partial, n, d, nlist)
     hashes["index"] = sha256_file(partial)
     timings["check_s"] = time.time() - t
+    # The rotation lands first; its CRC refuses it beside any other index.
+    if matrix is not None:
+        rot_partial = out_rot.with_name(out_rot.name + ".partial")
+        write_rot(rot_partial, matrix, nlist, crc)
+        hashes["rotation"] = sha256_file(rot_partial)
+        os.replace(rot_partial, out_rot)
+    elif out_rot.exists():
+        out_rot.unlink()
     os.replace(partial, out_index)
     hasher.join()
 
@@ -591,6 +666,9 @@ def build(args) -> dict:
         "metric": "inner_product",
         "qtype": "QT_8bit",
         "by_residual": True,
+        "range": {"stat": args.range[0], "arg": args.range[1]} if not args.base_index else "base",
+        "rotation": None if matrix is None else {"file": out_rot.name, "seed": args.rotate,
+                                                 "centroid_crc32": crc},
         "ids": "slot, ascending within every list",
         "d": d,
         "nlist": nlist,
@@ -643,6 +721,10 @@ def parse(argv=None):
     parser.add_argument("--out-dir", type=Path, help="where to write (default: beside the segment)")
     parser.add_argument("--threads", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="training sample and k-means seed")
+    parser.add_argument("--rotate", type=int, metavar="SEED",
+                        help="store R·x for a random orthogonal R from SEED (writes <id>.ivf.rot)")
+    parser.add_argument("--range", type=parse_range, default=("minmax", 0.0), metavar="STAT[:ARG]",
+                        help="the SQ8 value range: minmax (default), optim, quantiles:0.001, meanstd:3")
     parser.add_argument("--chunk", type=int, default=CHUNK, help="vectors per add")
     parser.add_argument("--force", action="store_true", help="replace existing outputs")
     args = parser.parse_args(argv)

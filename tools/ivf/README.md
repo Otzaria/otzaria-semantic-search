@@ -29,6 +29,15 @@ shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
 - **A delta** (`--base-index`) is not trained: it takes the base's centroids and SQ ranges,
   so a small delta is not clustered on its own handful of vectors, and its codes are the
   ones the base would hold. A base of another dimension or nlist is refused.
+- **Rotation** (`--rotate SEED`, off by default): the index holds `R·x` for a random
+  orthogonal `R` (QR of a seeded Gaussian matrix), so no single dimension carries an outsized
+  share of a vector and SQ8's per-dimension ranges fit better. Inner products are unchanged.
+  `R` is written to `<id>.ivf.rot`: header `OXVROT01`, `u32 d`, `u32 nlist`, `u64` CRC-32 of
+  the index's centroid bytes, then `d×d` little-endian f32, row-major. Clients rotate the
+  query (`R·q`) and refuse a file whose CRC is not their index's centroids. A delta copies
+  its base's rotation; `--rotate` with `--base-index` is refused.
+- **SQ8 ranges** (`--range`, default `minmax`): FAISS's `rangestat`, e.g. `quantiles:0.001`
+  clips the 0.1% tails of every dimension.
 
 ## The vectors
 

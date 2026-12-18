@@ -386,6 +386,60 @@ def test_a_delta_refuses_a_base_of_another_nlist_or_width(tmp_path):
                              "--out-dir", str(tmp_path / "d")]))
 
 
+def test_a_rotated_build_keeps_inner_products_and_stores_its_rotation(tmp_path):
+    wh, seg, x, _, _ = build_from_warehouse(tmp_path)
+    out = tmp_path / "out"
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--rotate", 7,
+               "--range", "quantiles:0.001", "--out-dir", out) == 0
+    index = load(out / "seg.ivf.faiss")
+    matrix, nlist, crc = ivf.read_rot(out / "seg.ivf.rot", 16)
+    np.testing.assert_allclose(matrix @ matrix.T, np.eye(16), atol=1e-5)
+    np.testing.assert_array_equal(matrix, ivf.rotation(7, 16))
+    assert nlist == 16 and crc == ivf.centroid_crc(faiss, index)
+    index.nprobe = 16
+    _, found = index.search(np.ascontiguousarray(x @ matrix.T), 1)
+    assert np.mean(found[:, 0] == np.arange(3000)) > 0.99
+    meta = json.loads((out / "seg.ivf.json").read_text())
+    assert meta["rotation"] == {"file": "seg.ivf.rot", "seed": 7, "centroid_crc32": crc}
+    assert meta["range"] == {"stat": "quantiles", "arg": 0.001}
+    assert meta["sha256"]["rotation"] == ivf.sha256_file(out / "seg.ivf.rot")
+    # Rebuilt without --rotate, the stale rotation goes.
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--out-dir", out, "--force") == 0
+    assert not (out / "seg.ivf.rot").exists()
+    assert json.loads((out / "seg.ivf.json").read_text())["rotation"] is None
+
+
+def test_a_delta_takes_its_base_rotation(tmp_path):
+    wh, seg, _, shas, vectors = build_from_warehouse(tmp_path)
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--rotate", 3,
+               "--out-dir", tmp_path / "base") == 0
+    base_path = tmp_path / "base/seg.ivf.faiss"
+    delta = segment_over(tmp_path, shas, np.arange(3990, 4000), 16, name="delta.oxv", flags=ivf.FLAG_DELTA)
+    with pytest.raises(ivf.BuildError, match="takes its base's rotation"):
+        ivf.build(ivf.parse(["--segment", str(delta), "--warehouse", str(wh), "--base-index", str(base_path),
+                             "--rotate", "3", "--out-dir", str(tmp_path / "d")]))
+    assert run("--segment", delta, "--warehouse", wh, "--base-index", base_path,
+               "--out-dir", tmp_path / "delta") == 0
+    assert (tmp_path / "delta/delta.ivf.rot").read_bytes() == (tmp_path / "base/seg.ivf.rot").read_bytes()
+    small = load(tmp_path / "delta/delta.ivf.faiss")
+    small.nprobe = 16
+    matrix = ivf.rotation(3, 16)
+    _, found = small.search(np.ascontiguousarray(vectors[3990:4000] @ matrix.T), 1)
+    np.testing.assert_array_equal(found[:, 0], np.arange(10))
+    # A rotation whose CRC names other centroids is refused.
+    other = tmp_path / "other"
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--seed", 99, "--out-dir", other) == 0
+    (other / "seg.ivf.rot").write_bytes((tmp_path / "base/seg.ivf.rot").read_bytes())
+    with pytest.raises(ivf.BuildError, match="belongs to another index"):
+        ivf.build(ivf.parse(["--segment", str(delta), "--warehouse", str(wh), "--base-index",
+                             str(other / "seg.ivf.faiss"), "--out-dir", str(tmp_path / "d2")]))
+
+
+def test_an_unknown_range_is_refused():
+    with pytest.raises(SystemExit):
+        ivf.parse(["--segment", "s.oxv", "--decode", "--range", "median"])
+
+
 def test_a_decode_build_says_so(tmp_path):
     rng = np.random.default_rng(14)
     path, _ = rot_segment(tmp_path, rng, n=600)
