@@ -207,6 +207,11 @@ pub struct InstallExpectation {
     /// The SHA-256 of the release manifest, published outside it. Without it an install
     /// detects damage and the wrong release, not a deliberately rebuilt one.
     pub published_manifest_sha256: Option<String>,
+    /// Restrict installation to an existing, readable CURRENT with this identity and a
+    /// lower library version than the release. Checked under the set's lock. A newer
+    /// generation of the same identity is eligible while it is still behind the release.
+    /// None permits the usual base replacement or repair.
+    pub update_from_identity_digest: Option<String>,
 }
 
 /// What an install did.
@@ -283,6 +288,7 @@ pub(super) fn reached(step: Step) -> Result<(), ArtifactError> {
 /// stands or is of another codec epoch; [`ArtifactError::PayloadChecksumFailed`] and
 /// [`ArtifactError::ManifestDisagreesWithPayload`] for a segment that is not the one the
 /// manifest describes; [`VectorStoreError::Corrupted`] for one whose bytes are damaged;
+/// [`ArtifactError::UpdatePreconditionFailed`] for a superseded update-only install;
 /// [`ArtifactError::InsufficientSpace`]; [`SemanticSearchError::Cancelled`].
 pub fn install_package(
     dir: &Path,
@@ -292,7 +298,10 @@ pub fn install_package(
 ) -> Result<ApplyReport, SemanticSearchError> {
     // 1. The lock, and whatever a crash left behind.
     let _lock = SetLock::take(dir)?;
-    recover(dir)?;
+    let update_from = expect.update_from_identity_digest.as_deref();
+    if update_from.is_none() {
+        recover(dir)?;
+    }
 
     // 2. The release applies.
     if let Some(published) = &expect.published_manifest_sha256 {
@@ -321,6 +330,25 @@ pub fn install_package(
         (Ok(None), Ok(None))
     );
     let current = installed.then(|| SegmentSet::open_unlocked(dir));
+    if let Some(expected) = update_from {
+        let info = current
+            .as_ref()
+            .and_then(|set| set.as_ref().ok())
+            .map(SegmentSet::info);
+        let reason = match info {
+            None => Some("CURRENT is missing or unreadable"),
+            Some(info) if info.recovered_from_previous => Some("CURRENT did not open"),
+            Some(info) if info.identity_digest != expected => Some("its identity has changed"),
+            Some(info) if info.library_version >= manifest.to_library_version => {
+                Some("its library version is already at or past the release")
+            }
+            Some(_) => None,
+        };
+        if let Some(reason) = reason {
+            return Err(ArtifactError::UpdatePreconditionFailed { reason }.into());
+        }
+        recover(dir)?;
+    }
     let current = match (manifest.kind, current) {
         (PackageKind::Delta, None) => {
             return Err(ArtifactError::DeltaDoesNotApply {

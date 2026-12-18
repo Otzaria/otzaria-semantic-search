@@ -632,6 +632,7 @@ fn a_delta_that_ships_no_vector_installs() {
             &InstallExpectation {
                 identity: manifest.identity.clone(),
                 published_manifest_sha256: None,
+                update_from_identity_digest: None,
             },
             &CancellationToken::new(),
         );

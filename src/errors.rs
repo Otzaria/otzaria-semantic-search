@@ -418,6 +418,10 @@ pub enum ArtifactError {
     #[error("The delta does not apply to this vector set: {field} — {reason}")]
     DeltaDoesNotApply { field: &'static str, reason: String },
 
+    /// An update-only install lost its eligible current generation before taking the lock.
+    #[error("The current vector set cannot receive this update: {reason}")]
+    UpdatePreconditionFailed { reason: &'static str },
+
     /// A release under the id of a segment the set holds with other bytes, which a generation
     /// that opens still stands on: a version that is installed — the same identity, kind,
     /// library versions and keys — published again, embedded or anchored anew. A sound
