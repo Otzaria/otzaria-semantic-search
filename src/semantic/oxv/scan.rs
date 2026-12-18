@@ -428,6 +428,13 @@ impl IvfScan<'_, '_> {
         work.pieces.retain(|piece| {
             self.ivfs[piece.seg as usize].is_none() || piece.end - piece.start == 1
         });
+        // Such a slot may be in the runs of an admitted book too: it takes one place.
+        let scanned: HashSet<(u16, u32)> = work
+            .pieces
+            .iter()
+            .filter(|piece| self.ivfs[piece.seg as usize].is_some())
+            .map(|piece| (piece.seg, piece.start))
+            .collect();
         work.total = work
             .pieces
             .iter()
@@ -484,7 +491,8 @@ impl IvfScan<'_, '_> {
             };
             let seg = seg as u16;
             for (slot, score) in found {
-                if view.is_deleted(slot) {
+                if view.is_deleted(slot) || (!scanned.is_empty() && scanned.contains(&(seg, slot)))
+                {
                     continue;
                 }
                 let mut rank = ordered(score);

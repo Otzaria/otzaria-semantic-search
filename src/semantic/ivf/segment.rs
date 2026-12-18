@@ -104,10 +104,11 @@ impl SegmentIvf {
         query: &[f32],
         books: &[usize],
     ) -> Result<Vec<(u32, f32)>, VectorStoreError> {
-        let mut runs: Vec<Run> = books
+        let runs: Vec<Run> = books
             .iter()
             .flat_map(|&book| self.runs.runs_of(book).iter().copied())
             .collect();
+        let mut runs = union(runs);
         let admitted: usize = runs.iter().map(|run| run.count as usize).sum();
         if admitted > EXACT_FILTER_MAX {
             let nlist = self.layout.nlist();
@@ -131,12 +132,12 @@ impl SegmentIvf {
         self.score_runs(query, runs)
     }
 
+    /// `runs` sorted by `(list, offset)`.
     fn score_runs(
         &self,
         query: &[f32],
-        mut runs: Vec<Run>,
+        runs: Vec<Run>,
     ) -> Result<Vec<(u32, f32)>, VectorStoreError> {
-        runs.sort_unstable_by_key(|run| (run.list, run.offset));
         let cold: Vec<Run> = runs
             .iter()
             .filter(|run| !self.list_prefetched(run.list as usize))
@@ -179,6 +180,22 @@ impl SegmentIvf {
     fn list_prefetched(&self, list: usize) -> bool {
         self.prefetched[list + 1].load(Ordering::Relaxed)
     }
+}
+
+/// `runs` sorted by `(list, offset)`, those that overlap or touch merged: a slot two
+/// books reach (one's own, the other's extra) is scored, and returned, once.
+fn union(mut runs: Vec<Run>) -> Vec<Run> {
+    runs.sort_unstable_by_key(|run| (run.list, run.offset));
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+    for run in runs {
+        match out.last_mut() {
+            Some(last) if last.list == run.list && run.offset <= last.offset + last.count => {
+                last.count = last.count.max(run.offset + run.count - last.offset);
+            }
+            _ => out.push(run),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
