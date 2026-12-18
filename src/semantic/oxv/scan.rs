@@ -534,6 +534,9 @@ impl IvfScan<'_, '_> {
                 }
             };
             let seg = seg as u16;
+            let slots: Vec<u32> = found.iter().map(|&(slot, _)| slot).collect();
+            view.segment
+                .prefetch_slots(&slots, !ranker.through_index(seg));
             for (slot, score) in found {
                 if view.is_deleted(slot) || gathered.contains(&(seg, slot)) {
                     continue;

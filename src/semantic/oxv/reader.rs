@@ -19,6 +19,7 @@ use crate::cancellation::CancellationToken;
 use crate::distribution::package::{PackageCounts, PackageKind};
 use crate::errors::VectorStoreError;
 use crate::semantic::chunk_key::ChunkKey;
+use crate::semantic::ivf::prefetch::OncePages;
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::format::{
     foreign_len, key_len, le_u16, le_u32, occurrence_len, BookEntry, DirectoryEntry, Header,
@@ -74,6 +75,7 @@ pub struct Segment {
     block_crcs: Range<usize>,
     /// The block-summed sections, in directory order, for [`Self::verify_blocks`].
     blocksummed: Vec<(SectionKind, Range<usize>)>,
+    prefetched: OncePages,
 }
 
 impl std::fmt::Debug for Segment {
@@ -536,6 +538,7 @@ impl Segment {
             tombstones: range(&tombstones_entry),
             block_crcs: range(&crcs_entry),
             blocksummed,
+            prefetched: OncePages::new(map.len()),
             header,
             map,
         };
@@ -794,6 +797,29 @@ impl Segment {
 
     fn raw_hint(&self, slot: u32) -> u32 {
         le_u32(&self.map, self.hints.start + slot as usize * 4)
+    }
+
+    /// Ask the OS to read ahead, once, what ranking and returning `slots` reads: their keys,
+    /// hints and windows, and with `vectors` their vectors and scales. Scattered slots then
+    /// arrive together, not one fault — and one read-ahead window around it — at a time.
+    /// Best effort; returns how many extents were advised.
+    pub fn prefetch_slots(&self, slots: &[u32], vectors: bool) -> usize {
+        let mut sections = vec![(Some(&self.keys), self.key_len), (Some(&self.hints), 4)];
+        sections.push((self.windows.as_ref(), 1));
+        if vectors {
+            sections.push((self.vectors.as_ref(), self.codec.bytes_per_vector()));
+            sections.push((self.scales.as_ref(), 4));
+        }
+        let ranges = sections
+            .into_iter()
+            .filter_map(|(section, width)| section.map(|section| (section.start, width)))
+            .flat_map(|(start, width)| {
+                slots.iter().map(move |&slot| {
+                    let at = start + slot as usize * width;
+                    at..at + width
+                })
+            });
+        self.prefetched.willneed(&self.map, ranges)
     }
 
     /// Whether the segment holds its vectors: false for a vectorless one.
