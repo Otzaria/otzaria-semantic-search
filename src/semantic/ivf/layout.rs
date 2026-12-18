@@ -59,6 +59,8 @@ pub struct IvfLayout {
     vmin: Box<[f32]>,
     vdiff: Box<[f32]>,
     lists: Box<[List]>,
+    /// Where the first list's codes start: everything before is the index's head.
+    head_len: usize,
 }
 
 impl std::fmt::Debug for IvfLayout {
@@ -390,6 +392,7 @@ impl IvfLayout {
                 ))
             }
         }
+        let head_len = c.at;
         let mut total = 0u64;
         let mut table = Vec::with_capacity(nlist_usize);
         let row = code_size + 8;
@@ -427,6 +430,7 @@ impl IvfLayout {
             vmin: vmin.into(),
             vdiff: vdiff.into(),
             lists: table.into(),
+            head_len,
             map,
         })
     }
@@ -446,6 +450,22 @@ impl IvfLayout {
 
     pub fn nlist(&self) -> usize {
         self.lists.len()
+    }
+
+    /// The file's length.
+    pub fn file_len(&self) -> u64 {
+        self.map.len() as u64
+    }
+
+    /// The bytes before the first list: the header, the centroids, the quantizer's ranges
+    /// and the list sizes — what names one training of one index.
+    pub fn head_range(&self) -> Range<usize> {
+        0..self.head_len
+    }
+
+    /// CRC-32 of [`Self::head_range`].
+    pub fn head_crc32(&self) -> u32 {
+        crc32fast::hash(&self.map[self.head_range()])
     }
 
     /// The `nprobe` FAISS stored, the default a search through FAISS starts from.
@@ -520,6 +540,43 @@ impl IvfLayout {
     /// List `list`'s codes.
     pub fn codes(&self, list: usize) -> &[u8] {
         &self.map[self.codes_range(list)]
+    }
+
+    /// Vector `offset` of list `list`'s code.
+    ///
+    /// # Panics
+    ///
+    /// When the list holds no vector `offset`.
+    pub fn code(&self, list: usize, offset: usize) -> &[u8] {
+        assert!(
+            offset < self.list_len(list),
+            "list {list} has no vector {offset}"
+        );
+        let at = self.lists[list].start + offset * self.d;
+        &self.map[at..at + self.d]
+    }
+
+    /// Vector `offset` of list `list` as FAISS decodes it, into `out`, which must be
+    /// [`Self::dim`] long: `vmin + (c + 0.5) / 255 · vdiff`, plus the centroid for a residual
+    /// index.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::code`], and when `out` is not [`Self::dim`] long.
+    pub fn decode(&self, list: usize, offset: usize, out: &mut [f32]) {
+        assert_eq!(out.len(), self.d, "a vector of the index's width");
+        let code = self.code(list, offset);
+        for (((x, c), vmin), vdiff) in out.iter_mut().zip(code).zip(&self.vmin).zip(&self.vdiff) {
+            *x = vmin + (f32::from(*c) + 0.5) / 255.0 * vdiff;
+        }
+        if self.by_residual {
+            for (x, m) in out
+                .iter_mut()
+                .zip(self.centroid_bytes(list).as_chunks::<4>().0)
+            {
+                *x += f32::from_le_bytes(*m);
+            }
+        }
     }
 
     /// List `list`'s ids, in list order.
@@ -646,6 +703,15 @@ impl<'a> QueryScorer<'a> {
     /// When the run is not inside the list.
     pub fn score_run(&self, list: usize, start: usize, count: usize, out: &mut Vec<f32>) {
         self.score_codes(self.list_bias(list), list, start, count, out);
+    }
+
+    /// The inner product with vector `offset` of list `list`.
+    ///
+    /// # Panics
+    ///
+    /// When the list holds no vector `offset`.
+    pub fn score_one(&self, list: usize, offset: usize) -> f32 {
+        self.list_bias(list) + dot_codes(&self.weights, self.layout.code(list, offset))
     }
 
     /// The inner products with every vector of `runs`, in order, appended to `out`. The

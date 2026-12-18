@@ -1,28 +1,36 @@
-//! The runs table: for each book of a segment, where its slots lie in the IVF lists.
+//! The runs table: for each book of a segment, where its slots lie in the IVF lists, and
+//! for each slot, the list that holds it.
 //!
 //! The index's ids are the segment's slots, so a book's records — its primary slots and
 //! the slots its extras share — are scattered across the lists. A **run** is a stretch of
 //! one list holding only that book's slots: `(list, offset, count)`. A search filtered to a
 //! few books scores exactly their runs, in list order, and reads nothing else.
 //!
+//! A single slot — one a filter gathers from another book, one a host names — is found by
+//! its list, from the table, and its place in the list by a binary search of the list's
+//! ids, which ascend: the index is built by adding the slots in order.
+//!
 //! The table is the sidecar `<id>.ivf.runs`, little-endian:
 //!
 //! ```text
 //!  0  magic "OXVRUNS1"
-//!  8  u32 version = 1
+//!  8  u32 version = 2
 //! 12  u32 book_count                    the segment's, in its order
 //! 16  u64 run_count
 //! 24  [u8; 16] segment_id               the segment's header
 //! 40  u32 nlist
-//! 44  u32 reserved = 0
-//! 48  u64 book_start[book_count + 1]    book b's runs are runs[book_start[b]..book_start[b + 1]]
+//! 44  u32 index_head_crc32              CRC-32 of the index's head (`IvfLayout::head_range`)
+//! 48  u64 slot_count
+//! 56  u64 book_start[book_count + 1]    book b's runs are runs[book_start[b]..book_start[b + 1]]
 //!  …  run_count × (list u32, offset u32, count u32)
+//!  …  slot_count × u16 list             the list holding each slot
 //!  …  u32 CRC-32 of every byte before it
 //! ```
 //!
 //! A book's runs are sorted by `(list, offset)`, and runs that touch are merged. A slot a
 //! book reaches twice — an extra of the book naming one of its own slots — is in one run
-//! once. Foreign records have no slot in this segment and no run.
+//! once. Foreign records have no slot in this segment and no run. Version 1 had neither
+//! the head's CRC nor the slots' lists, and is refused.
 
 use crate::errors::VectorStoreError;
 use crate::semantic::ivf::layout::IvfLayout;
@@ -34,9 +42,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const MAGIC: [u8; 8] = *b"OXVRUNS1";
-pub const VERSION: u32 = 1;
-const HEADER_LEN: usize = 48;
+pub const VERSION: u32 = 2;
+const HEADER_LEN: usize = 56;
 const RUN_LEN: usize = 12;
+/// A slot's list is stored in 16 bits.
+pub const MAX_NLIST: usize = 1 << 16;
 
 /// Vectors `offset..offset + count` of IVF list `list`.
 ///
@@ -51,12 +61,16 @@ pub struct Run {
 }
 
 enum Store {
-    Owned(Box<[Run]>),
-    /// The file, its runs from byte `at`.
+    Owned {
+        runs: Box<[Run]>,
+        slot_lists: Box<[u16]>,
+    },
+    /// The file, its runs from byte `at` and its slots' lists after them.
     Mapped {
         map: Mmap,
         at: usize,
         count: usize,
+        lists_at: usize,
     },
 }
 
@@ -64,6 +78,8 @@ enum Store {
 pub struct Runs {
     segment_id: [u8; 16],
     nlist: u32,
+    index_head_crc32: u32,
+    slot_count: u32,
     book_start: Box<[u64]>,
     store: Store,
 }
@@ -94,11 +110,36 @@ impl Runs {
         self.nlist
     }
 
+    /// CRC-32 of the head of the index the table was built against.
+    pub fn index_head_crc32(&self) -> u32 {
+        self.index_head_crc32
+    }
+
+    pub fn slot_count(&self) -> u32 {
+        self.slot_count
+    }
+
+    /// The list holding `slot`.
+    ///
+    /// # Panics
+    ///
+    /// When `slot` is not below [`Self::slot_count`].
+    pub fn slot_list(&self, slot: u32) -> usize {
+        assert!(slot < self.slot_count, "slot {slot} of {}", self.slot_count);
+        match &self.store {
+            Store::Owned { slot_lists, .. } => usize::from(slot_lists[slot as usize]),
+            Store::Mapped { map, lists_at, .. } => {
+                let at = lists_at + slot as usize * 2;
+                usize::from(u16::from_le_bytes([map[at], map[at + 1]]))
+            }
+        }
+    }
+
     /// Every run, book after book.
     pub fn all(&self) -> &[Run] {
         match &self.store {
-            Store::Owned(runs) => runs,
-            Store::Mapped { map, at, count } => {
+            Store::Owned { runs, .. } => runs,
+            Store::Mapped { map, at, count, .. } => {
                 let bytes = &map[*at..*at + count * RUN_LEN];
                 // SAFETY: `Run` is three `u32`s with no padding, for which every bit pattern
                 // is a value; `open` refuses a big-endian host and checked that `at` is
@@ -122,15 +163,21 @@ impl Runs {
     /// The file's bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let runs = self.all();
-        let mut out =
-            Vec::with_capacity(HEADER_LEN + self.book_start.len() * 8 + runs.len() * RUN_LEN + 4);
+        let mut out = Vec::with_capacity(
+            HEADER_LEN
+                + self.book_start.len() * 8
+                + runs.len() * RUN_LEN
+                + self.slot_count as usize * 2
+                + 4,
+        );
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&(self.book_count() as u32).to_le_bytes());
         out.extend_from_slice(&(runs.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.segment_id);
         out.extend_from_slice(&self.nlist.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&self.index_head_crc32.to_le_bytes());
+        out.extend_from_slice(&u64::from(self.slot_count).to_le_bytes());
         for start in self.book_start.iter() {
             out.extend_from_slice(&start.to_le_bytes());
         }
@@ -138,6 +185,9 @@ impl Runs {
             out.extend_from_slice(&run.list.to_le_bytes());
             out.extend_from_slice(&run.offset.to_le_bytes());
             out.extend_from_slice(&run.count.to_le_bytes());
+        }
+        for slot in 0..self.slot_count {
+            out.extend_from_slice(&(self.slot_list(slot) as u16).to_le_bytes());
         }
         let crc = crc32fast::hash(&out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -156,9 +206,10 @@ impl Runs {
     }
 
     /// Map the table at `path` and check it against the index and segment it describes:
-    /// its CRC, its counts, a `book_start` that rises from 0 to the run count, and every
-    /// run inside its list, each book's sorted with touching runs merged, covering no more
-    /// than the book's records.
+    /// its CRC, its counts, the index's head, a `book_start` that rises from 0 to the run
+    /// count, every run inside its list, each book's sorted with touching runs merged,
+    /// covering no more than the book's records, and slots' lists that fill each list to
+    /// its length.
     ///
     /// # Errors
     ///
@@ -186,44 +237,50 @@ impl Runs {
             reason: format!("runs table {}: {reason}", path.display()),
         };
 
-        if map.len() < HEADER_LEN + 8 + 4 || map[..8] != MAGIC {
+        if map.len() < 16 || map[..8] != MAGIC {
+            return Err(corrupted("not a runs table".to_string()));
+        }
+        let version = u32_at(&map, 8);
+        if version != VERSION {
+            return Err(open_failed(format!(
+                "it is version {version}, and this build reads {VERSION}: build it again with \
+                 ivf-runs"
+            )));
+        }
+        if map.len() < HEADER_LEN + 8 + 4 {
             return Err(corrupted("not a runs table".to_string()));
         }
         let crc_at = map.len() - 4;
         if u32_at(&map, crc_at) != crc32fast::hash(&map[..crc_at]) {
             return Err(corrupted("its CRC does not match".to_string()));
         }
-        let version = u32_at(&map, 8);
-        if version != VERSION {
-            return Err(open_failed(format!(
-                "it is version {version}, and this build reads {VERSION}"
-            )));
-        }
         let book_count = u32_at(&map, 12) as usize;
         let run_count = u64::from_le_bytes(map[16..24].try_into().expect("eight bytes"));
         let segment_id: [u8; 16] = map[24..40].try_into().expect("sixteen bytes");
         let nlist = u32_at(&map, 40);
-        if u32_at(&map, 44) != 0 {
-            return Err(corrupted("its reserved field is not 0".to_string()));
-        }
-        if segment_id != segment.segment_id() || book_count != segment.books().len() {
+        let index_head_crc32 = u32_at(&map, 44);
+        let slot_count = u64::from_le_bytes(map[48..56].try_into().expect("eight bytes"));
+        if segment_id != segment.segment_id()
+            || book_count != segment.books().len()
+            || slot_count != u64::from(segment.slot_count())
+        {
             return Err(open_failed(format!(
                 "it describes a segment of {book_count} book(s) with another id, not {}",
                 segment.path().display()
             )));
         }
-        if nlist as usize != layout.nlist() {
+        if nlist as usize != layout.nlist() || index_head_crc32 != layout.head_crc32() {
             return Err(open_failed(format!(
-                "it describes {nlist} lists, and {} has {}",
+                "it describes an index of {nlist} lists other than {}",
                 layout.path().display(),
-                layout.nlist()
             )));
         }
         let runs_at = HEADER_LEN + (book_count + 1) * 8;
-        let expected = usize::try_from(run_count)
+        let lists_at = usize::try_from(run_count)
             .ok()
             .and_then(|count| count.checked_mul(RUN_LEN))
-            .and_then(|bytes| bytes.checked_add(runs_at + 4));
+            .and_then(|bytes| bytes.checked_add(runs_at));
+        let expected = lists_at.and_then(|at| at.checked_add(slot_count as usize * 2 + 4));
         if expected != Some(map.len()) {
             return Err(corrupted(format!(
                 "{book_count} book(s) and {run_count} run(s) do not fill its {} bytes",
@@ -250,11 +307,14 @@ impl Runs {
         let runs = Self {
             segment_id,
             nlist,
+            index_head_crc32,
+            slot_count: slot_count as u32,
             book_start,
             store: Store::Mapped {
                 map,
                 at: runs_at,
                 count: run_count as usize,
+                lists_at: lists_at.expect("checked with the file's length"),
             },
         };
         runs.check(layout, segment).map_err(corrupted)?;
@@ -266,10 +326,10 @@ impl Runs {
             let runs = self.runs_of(index);
             let mut covered = 0u64;
             for (i, run) in runs.iter().enumerate() {
-                let len = layout.list_len(run.list as usize) as u64;
                 if run.list >= self.nlist
                     || run.count == 0
-                    || u64::from(run.offset) + u64::from(run.count) > len
+                    || u64::from(run.offset) + u64::from(run.count)
+                        > layout.list_len(run.list as usize) as u64
                 {
                     return Err(format!(
                         "book {index}'s run {run:?} is empty or outside its list"
@@ -298,7 +358,52 @@ impl Runs {
                 ));
             }
         }
-        Ok(())
+        self.check_slot_lists(layout)
+    }
+
+    /// Every slot's list is one of the index's, and each list is named by as many slots as
+    /// it holds: with as many slots as vectors, every slot is in the list it names or the
+    /// ids' check at lookup refuses it.
+    fn check_slot_lists(&self, layout: &IvfLayout) -> Result<(), String> {
+        let nlist = self.nlist as usize;
+        let shares = slot_shares(self.slot_count);
+        let partial: Vec<Result<Vec<u64>, u32>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = shares
+                .iter()
+                .map(|share| {
+                    let share = share.clone();
+                    scope.spawn(move || {
+                        let mut counts = vec![0u64; nlist];
+                        for slot in share {
+                            *counts.get_mut(self.slot_list(slot)).ok_or(slot)? += 1;
+                        }
+                        Ok(counts)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("a slot-list worker panicked"))
+                .collect()
+        });
+        let mut counts = vec![0u64; nlist];
+        for share in partial {
+            let share = share.map_err(|slot| {
+                format!(
+                    "slot {slot} names list {}, past {nlist}",
+                    self.slot_list(slot)
+                )
+            })?;
+            counts.iter_mut().zip(share).for_each(|(a, b)| *a += b);
+        }
+        match (0..nlist).find(|&list| counts[list] != layout.list_len(list) as u64) {
+            Some(list) => Err(format!(
+                "{} slot(s) name list {list}, which holds {}",
+                counts[list],
+                layout.list_len(list)
+            )),
+            None => Ok(()),
+        }
     }
 }
 
@@ -310,8 +415,18 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
+/// `0..slot_count` in one share per core.
+fn slot_shares(slot_count: u32) -> Vec<std::ops::Range<u32>> {
+    let n = threads() as u64;
+    let total = u64::from(slot_count);
+    (0..n)
+        .map(|i| (total * i / n) as u32..(total * (i + 1) / n) as u32)
+        .collect()
+}
+
 /// Each slot's place in the index, `list << 32 | offset`, from the index's ids, on every
-/// core. Refuses ids that are not each of the segment's slots exactly once.
+/// core. Refuses ids that are not each of the segment's slots exactly once, ascending in
+/// every list.
 fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<AtomicU64>, String> {
     if layout.ntotal() != u64::from(slot_count) {
         return Err(format!(
@@ -323,6 +438,12 @@ fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<AtomicU64>, Stri
     {
         return Err(format!("list {list} holds more than 2³² vectors"));
     }
+    if layout.nlist() > MAX_NLIST {
+        return Err(format!(
+            "the index has {} lists, and a runs table names at most {MAX_NLIST}",
+            layout.nlist()
+        ));
+    }
     let positions: Vec<AtomicU64> = (0..slot_count).map(|_| AtomicU64::new(u64::MAX)).collect();
     let next = AtomicUsize::new(0);
     let fault: Mutex<Option<String>> = Mutex::new(None);
@@ -333,12 +454,19 @@ fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<AtomicU64>, Stri
                 if list >= layout.nlist() || fault.lock().expect("unpoisoned").is_some() {
                     return;
                 }
+                let mut previous = -1i64;
                 for (offset, id) in layout.ids(list).iter().enumerate() {
                     let wrong = if !(0..i64::from(slot_count)).contains(&id) {
                         Some(format!(
                             "list {list} holds id {id}, not a slot of the segment"
                         ))
+                    } else if id <= previous {
+                        Some(format!(
+                            "list {list}'s ids do not ascend: {id} follows {previous}; the \
+                             index was not built by adding the slots in order"
+                        ))
                     } else {
+                        previous = id;
                         let place = (list as u64) << 32 | offset as u64;
                         let before = positions[id as usize].swap(place, Ordering::Relaxed);
                         (before != u64::MAX).then(|| format!("slot {id} is in the index twice"))
@@ -385,7 +513,8 @@ fn book_runs(mut places: Vec<u64>) -> Vec<Run> {
 /// # Errors
 ///
 /// [`VectorStoreError::Corrupted`] when the index's ids are not the segment's slots, each
-/// exactly once, or a list is too long for a run's `u32` offset.
+/// exactly once and ascending in every list, a list is too long for a run's `u32` offset,
+/// or there are more than [`MAX_NLIST`] lists.
 pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorStoreError> {
     let positions =
         positions(layout, segment.slot_count()).map_err(|reason| VectorStoreError::Corrupted {
@@ -438,6 +567,17 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
     for (index, runs) in done.into_iter().flatten() {
         per_book[index] = runs;
     }
+    let mut slot_lists = vec![0u16; positions.len()];
+    std::thread::scope(|scope| {
+        let per = positions.len().div_ceil(threads()).max(1);
+        for (lists, places) in slot_lists.chunks_mut(per).zip(positions.chunks(per)) {
+            scope.spawn(move || {
+                for (list, place) in lists.iter_mut().zip(places) {
+                    *list = (place.load(Ordering::Relaxed) >> 32) as u16;
+                }
+            });
+        }
+    });
     let mut book_start = Vec::with_capacity(books.len() + 1);
     let mut runs = Vec::with_capacity(per_book.iter().map(Vec::len).sum());
     book_start.push(0u64);
@@ -448,8 +588,13 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
     Ok(Runs {
         segment_id: segment.segment_id(),
         nlist: layout.nlist() as u32,
+        index_head_crc32: layout.head_crc32(),
+        slot_count: segment.slot_count(),
         book_start: book_start.into(),
-        store: Store::Owned(runs.into()),
+        store: Store::Owned {
+            runs: runs.into(),
+            slot_lists: slot_lists.into(),
+        },
     })
 }
 
