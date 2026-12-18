@@ -423,6 +423,7 @@ mod with_a_backend {
             &InstallExpectation {
                 identity: identity.clone(),
                 published_manifest_sha256: Some(reported_manifest_sha256(&stdout)),
+                update_from_identity_digest: None,
             },
             &CancellationToken::new(),
         )
@@ -609,6 +610,7 @@ fn the_real_model_builds_a_package_that_installs_and_answers() {
         &InstallExpectation {
             identity: report.manifest.identity.clone(),
             published_manifest_sha256: Some(report.manifest_sha256.clone()),
+            update_from_identity_digest: None,
         },
         &CancellationToken::new(),
     )
