@@ -9,16 +9,23 @@
 //!
 //! ```text
 //!  0  magic "OXVRUNS1"
-//!  8  u32 version = 1
+//!  8  u32 version = 2
 //! 12  u32 book_count                    the segment's, in its order
 //! 16  u64 run_count
 //! 24  [u8; 16] segment_id               the segment's header
 //! 40  u32 nlist
-//! 44  u32 reserved = 0
-//! 48  u64 book_start[book_count + 1]    book b's runs are runs[book_start[b]..book_start[b + 1]]
+//! 44  u32 segment_crc                   the segment's [`Segment::header_crc32`]
+//! 48  u32 index_crc                     the index's [`IvfLayout::fingerprint`]
+//! 52  u32 reserved = 0
+//! 56  u64 book_start[book_count + 1]    book b's runs are runs[book_start[b]..book_start[b + 1]]
 //!  …  run_count × (list u32, offset u32, count u32)
 //!  …  u32 CRC-32 of every byte before it
 //! ```
+//!
+//! The table binds the pair: the index and the runs open only beside the segment whose bytes
+//! they were built from — not one that took its file name, as a compaction's or a release
+//! published again under the same id would, nor one of the same slot count — and the runs
+//! only with the index they were built against.
 //!
 //! A book's runs are sorted by `(list, offset)`, and runs that touch are merged. A slot a
 //! book reaches twice — an extra of the book naming one of its own slots — is in one run
@@ -34,8 +41,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const MAGIC: [u8; 8] = *b"OXVRUNS1";
-pub const VERSION: u32 = 1;
-const HEADER_LEN: usize = 48;
+pub const VERSION: u32 = 2;
+const HEADER_LEN: usize = 56;
 const RUN_LEN: usize = 12;
 
 /// Vectors `offset..offset + count` of IVF list `list`.
@@ -63,6 +70,8 @@ enum Store {
 /// A segment's runs table, built or opened.
 pub struct Runs {
     segment_id: [u8; 16],
+    segment_crc: u32,
+    index_crc: u32,
     nlist: u32,
     book_start: Box<[u64]>,
     store: Store,
@@ -130,6 +139,8 @@ impl Runs {
         out.extend_from_slice(&(runs.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.segment_id);
         out.extend_from_slice(&self.nlist.to_le_bytes());
+        out.extend_from_slice(&self.segment_crc.to_le_bytes());
+        out.extend_from_slice(&self.index_crc.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         for start in self.book_start.iter() {
             out.extend_from_slice(&start.to_le_bytes());
@@ -203,7 +214,9 @@ impl Runs {
         let run_count = u64::from_le_bytes(map[16..24].try_into().expect("eight bytes"));
         let segment_id: [u8; 16] = map[24..40].try_into().expect("sixteen bytes");
         let nlist = u32_at(&map, 40);
-        if u32_at(&map, 44) != 0 {
+        let segment_crc = u32_at(&map, 44);
+        let index_crc = u32_at(&map, 48);
+        if u32_at(&map, 52) != 0 {
             return Err(corrupted("its reserved field is not 0".to_string()));
         }
         if segment_id != segment.segment_id() || book_count != segment.books().len() {
@@ -212,11 +225,16 @@ impl Runs {
                 segment.path().display()
             )));
         }
-        if nlist as usize != layout.nlist() {
+        if segment_crc != segment.header_crc32() {
             return Err(open_failed(format!(
-                "it describes {nlist} lists, and {} has {}",
-                layout.path().display(),
-                layout.nlist()
+                "it was built from other bytes than {} holds under that id",
+                segment.path().display()
+            )));
+        }
+        if nlist as usize != layout.nlist() || index_crc != layout.fingerprint() {
+            return Err(open_failed(format!(
+                "it was built against another index than {}",
+                layout.path().display()
             )));
         }
         let runs_at = HEADER_LEN + (book_count + 1) * 8;
@@ -249,6 +267,8 @@ impl Runs {
         }
         let runs = Self {
             segment_id,
+            segment_crc,
+            index_crc,
             nlist,
             book_start,
             store: Store::Mapped {
@@ -447,6 +467,8 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
     }
     Ok(Runs {
         segment_id: segment.segment_id(),
+        segment_crc: segment.header_crc32(),
+        index_crc: layout.fingerprint(),
         nlist: layout.nlist() as u32,
         book_start: book_start.into(),
         store: Store::Owned(runs.into()),

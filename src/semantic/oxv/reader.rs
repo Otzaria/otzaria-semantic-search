@@ -617,6 +617,13 @@ impl Segment {
         self.header.segment_id
     }
 
+    /// The header's CRC-32. The header holds every section's CRC — BLOCK_CRCS's covering
+    /// every block's — so it changes with any byte of the file: a fingerprint of the bytes
+    /// read from one page. A release's id does not cover its vectors or hints.
+    pub fn header_crc32(&self) -> u32 {
+        le_u32(&self.map, HEADER_CRC_OFFSET)
+    }
+
     pub fn identity_digest(&self) -> [u8; 32] {
         self.header.identity_digest
     }

@@ -88,7 +88,7 @@ fn a_written_table_opens_mapped_and_equal() {
     built.write(&path).unwrap();
     assert_eq!(
         std::fs::metadata(&path).unwrap().len() as usize,
-        48 + 8 * (segment.books().len() + 1) + 12 * built.run_count() + 4
+        56 + 8 * (segment.books().len() + 1) + 12 * built.run_count() + 4
     );
     let opened = Runs::open(&path, &layout, &segment).unwrap();
     assert_eq!(opened.all(), built.all());
@@ -121,7 +121,7 @@ fn a_damaged_or_foreign_table_is_refused() {
     let (_, _, segment, layout) = fixture(&dir, 3);
     let good = build_runs(&layout, &segment).unwrap().to_bytes();
     let path = dir.join("bad.ivf.runs");
-    let runs_at = 48 + 8 * (segment.books().len() + 1);
+    let runs_at = 56 + 8 * (segment.books().len() + 1);
 
     let mut flipped = good.clone();
     flipped[runs_at] ^= 1;
@@ -142,7 +142,7 @@ fn a_damaged_or_foreign_table_is_refused() {
 
     // A book start that falls back.
     let mut falling = good.clone();
-    falling[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+    falling[64..72].copy_from_slice(&u64::MAX.to_le_bytes());
     let reason = refusal(&path, &resealed(falling), &layout, &segment);
     assert!(reason.contains("do not rise"), "{reason}");
 
@@ -175,4 +175,30 @@ fn an_index_whose_ids_are_not_the_slots_is_refused() {
     let layout = IvfLayout::open(&index_path).unwrap();
     let error = build_runs(&layout, &segment).unwrap_err().to_string();
     assert!(error.contains("not a slot"), "{error}");
+}
+
+#[test]
+fn a_table_opens_only_beside_the_bytes_and_the_index_it_was_built_from() {
+    let (dir_a, dir_b) = (
+        TempDir::new("ivf_runs_bound_a"),
+        TempDir::new("ivf_runs_bound_b"),
+    );
+    // The same keys in the same slots, other vectors: one segment id, other bytes — a
+    // release published again — and another index.
+    let (_, _, segment_a, layout_a) = fixture(&dir_a, 5);
+    let (_, _, segment_b, layout_b) = fixture(&dir_b, 6);
+    assert_eq!(segment_a.segment_id(), segment_b.segment_id());
+    assert_ne!(segment_a.header_crc32(), segment_b.header_crc32());
+    assert_eq!(layout_a.nlist(), layout_b.nlist());
+    let path = dir_a.join("seg.ivf.runs");
+    build_runs(&layout_a, &segment_a)
+        .unwrap()
+        .write(&path)
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(Runs::open(&path, &layout_a, &segment_a).is_ok());
+    let reason = refusal(&path, &bytes, &layout_a, &segment_b);
+    assert!(reason.contains("other bytes"), "{reason}");
+    let reason = refusal(&path, &bytes, &layout_b, &segment_a);
+    assert!(reason.contains("another index"), "{reason}");
 }

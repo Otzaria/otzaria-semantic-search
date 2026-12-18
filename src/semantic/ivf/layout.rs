@@ -499,6 +499,21 @@ impl IvfLayout {
             .collect()
     }
 
+    /// CRC-32 of what the index was trained to and holds: its centroids, its scalar
+    /// quantizer's ranges and every list's length. A delta built on its base's quantizer
+    /// differs from the base in its lengths; another training, in all three.
+    pub fn fingerprint(&self) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&self.map[self.centroids.clone()]);
+        for value in self.vmin.iter().chain(self.vdiff.iter()) {
+            hasher.update(&value.to_le_bytes());
+        }
+        for list in self.lists.iter() {
+            hasher.update(&(list.len as u64).to_le_bytes());
+        }
+        hasher.finalize()
+    }
+
     /// How many vectors list `list` holds.
     pub fn list_len(&self, list: usize) -> usize {
         self.lists[list].len
