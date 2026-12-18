@@ -77,7 +77,7 @@ fn advise(map: &Mmap, extents: Vec<Range<usize>>) -> usize {
     }
     #[cfg(not(unix))]
     {
-        let _ = extents;
+        let _ = (map, extents);
         0
     }
 }
