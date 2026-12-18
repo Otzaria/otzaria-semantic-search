@@ -121,12 +121,33 @@ jobs:
       - name: Build Release
         run: cargo build --release --all-targets
 
-  # The IVF index's FAISS link (feature `faiss-ivf`). FAISS and OpenBLAS are built from
-  # their pinned tags by tools/faiss/build_faiss.sh; the prefix is cached on the script's
-  # hash, so changing a pin or a flag rebuilds it.
+  # The IVF index's FAISS link (feature `faiss-ivf`), on every platform the app ships.
+  # FAISS, OpenBLAS and (Apple) LLVM's OpenMP runtime are built from their pinned tags by
+  # tools/faiss/build_faiss.sh; each target's prefix is cached on the script's hash, so
+  # changing a pin or a flag rebuilds it. Native targets run clippy and the tests; the
+  # others are cross-built: clippy for the target, and the test binaries linked.
   faiss-ivf:
-    name: FAISS IVF (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: FAISS IVF (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, native: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, native: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, native: true }
+          - { os: macos-latest, target: aarch64-apple-ios }
+          - { os: macos-latest, target: aarch64-apple-ios-sim }
+          - { os: ubuntu-latest, target: aarch64-linux-android, android: true }
+          - { os: ubuntu-latest, target: armv7-linux-androideabi, android: true }
+          - { os: ubuntu-latest, target: x86_64-linux-android, android: true }
+    defaults:
+      run:
+        shell: bash
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      ANDROID_API: "24"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -134,32 +155,68 @@ jobs:
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
           components: clippy
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: faiss-ivf
+          key: faiss-ivf-${{ matrix.target }}
+
+      - name: Locate the prefix and the toolchain
+        run: |
+          tmp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null; then tmp="$(cygpath -u "$tmp")"; fi
+          {
+            echo "FAISS_PREFIX=$tmp/faiss"
+            echo "FAISS_WORK=$tmp/faiss-work"
+            echo "OTZARIA_FAISS_DIR=$RUNNER_TEMP/faiss"
+          } >> "$GITHUB_ENV"
+          case "${{ matrix.target }}" in
+            *-android*)
+              ndk="$ANDROID_NDK_LATEST_HOME"
+              echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+              bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              target="${{ matrix.target }}"
+              clang="${target/armv7-/armv7a-}$ANDROID_API-clang"
+              upper="$(echo "$target" | tr 'a-z-' 'A-Z_')"
+              lower="${target//-/_}"
+              {
+                echo "CARGO_TARGET_${upper}_LINKER=$bin/$clang"
+                echo "CC_${lower}=$bin/$clang"
+                echo "CXX_${lower}=$bin/$clang++"
+                echo "AR_${lower}=$bin/llvm-ar"
+              } >> "$GITHUB_ENV"
+              ;;
+          esac
 
       - name: Cache the FAISS prefix
         id: faiss-cache
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/faiss
-          key: faiss-${{ runner.os }}-${{ hashFiles('tools/faiss/build_faiss.sh') }}
+          key: faiss-${{ matrix.target }}-${{ hashFiles('tools/faiss/build_faiss.sh') }}
 
       - name: Build FAISS
         if: steps.faiss-cache.outputs.cache-hit != 'true'
-        run: tools/faiss/build_faiss.sh --prefix "$RUNNER_TEMP/faiss" --work "$RUNNER_TEMP/faiss-work"
+        run: >-
+          tools/faiss/build_faiss.sh --target "${{ matrix.target }}"
+          --prefix "$FAISS_PREFIX" --work "$FAISS_WORK"
 
+      # On Android clippy takes the tests' `const { … }` thread-locals for non-const ones
+      # (`missing_const_for_thread_local`, a false positive there).
       - name: Clippy (faiss-ivf)
-        run: cargo clippy --all-targets --features faiss-ivf -- -D warnings
-        env:
-          OTZARIA_FAISS_DIR: ${{ runner.temp }}/faiss
+        run: >-
+          cargo clippy --all-targets --features faiss-ivf --target "${{ matrix.target }}" --
+          -D warnings ${{ matrix.android && '-A clippy::missing_const_for_thread_local' || '' }}
 
       - name: Test (faiss-ivf)
-        run: cargo test --lib --tests --features faiss-ivf
-        env:
-          OTZARIA_FAISS_DIR: ${{ runner.temp }}/faiss
+        if: matrix.native
+        run: cargo test --lib --tests --features faiss-ivf --target "${{ matrix.target }}"
+
+      # No device here: linking proves the prefix and build.rs's recipe for the target.
+      - name: Link the test binaries (faiss-ivf)
+        if: ${{ !matrix.native }}
+        run: cargo test --no-run --lib --tests --features faiss-ivf --target "${{ matrix.target }}"
 
   # Separate job, on all three runners. Nothing native is built here — ONNX Runtime is
   # a shared library the backend loads at run time, never links — so what differs by
