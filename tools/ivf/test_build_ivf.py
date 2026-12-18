@@ -396,6 +396,14 @@ def test_a_rotated_build_keeps_inner_products_and_stores_its_rotation(tmp_path):
     np.testing.assert_allclose(matrix @ matrix.T, np.eye(16), atol=1e-5)
     np.testing.assert_array_equal(matrix, ivf.rotation(7, 16))
     assert nlist == 16 and crc == ivf.centroid_crc(faiss, index)
+    # As the crate reads them (src/semantic/ivf/segment.rs, layout.rs): the header, and the
+    # CRC-32 of the centroid bytes where they lie in the index file.
+    rot = (out / "seg.ivf.rot").read_bytes()
+    assert len(rot) == 24 + 4 * 16 * 16
+    assert struct.unpack_from("<8sIIQ", rot) == (b"OXVROT01", 16, 16, crc)
+    raw = (out / "seg.ivf.faiss").read_bytes()
+    assert raw[:4] == b"IwSq" and raw[53:57] == b"IxFI"
+    assert zlib.crc32(raw[98:98 + 16 * 16 * 4]) == crc
     index.nprobe = 16
     _, found = index.search(np.ascontiguousarray(x @ matrix.T), 1)
     assert np.mean(found[:, 0] == np.arange(3000)) > 0.99

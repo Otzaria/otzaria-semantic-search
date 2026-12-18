@@ -19,4 +19,4 @@ pub mod faiss;
 #[cfg(feature = "faiss-ivf")]
 mod segment;
 #[cfg(feature = "faiss-ivf")]
-pub use segment::{sidecar_paths, SegmentIvf, EXACT_FILTER_MAX, NPROBE};
+pub use segment::{rotation_path, sidecar_paths, SegmentIvf, EXACT_FILTER_MAX, NPROBE};

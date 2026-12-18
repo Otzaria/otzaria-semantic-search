@@ -464,6 +464,19 @@ impl Drop for Selector {
 /// positions, to `path`: what the build tool makes, for tests.
 #[cfg(test)]
 pub(crate) fn write_test_index(path: &Path, dim: usize, nlist: usize, vectors: &[f32]) {
+    write_test_index_trained_on(path, dim, nlist, vectors, vectors);
+}
+
+/// [`write_test_index`] trained on `train` rather than on `vectors`: the same `train`
+/// gives the same centroids, as a delta built from its base's quantizer has.
+#[cfg(test)]
+pub(crate) fn write_test_index_trained_on(
+    path: &Path,
+    dim: usize,
+    nlist: usize,
+    train: &[f32],
+    vectors: &[f32],
+) {
     let n = vectors.len() / dim;
     let description = CString::new(format!("IVF{nlist},SQ8")).unwrap();
     let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
@@ -480,8 +493,8 @@ pub(crate) fn write_test_index(path: &Path, dim: usize, nlist: usize, vectors: &
         .unwrap();
         check(sys::faiss_Index_train(
             raw,
-            n as sys::idx_t,
-            vectors.as_ptr(),
+            (train.len() / dim) as sys::idx_t,
+            train.as_ptr(),
         ))
         .unwrap();
         check(sys::faiss_Index_add_with_ids(
