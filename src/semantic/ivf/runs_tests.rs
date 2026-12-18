@@ -158,16 +158,21 @@ fn an_index_whose_ids_are_not_the_slots_is_refused() {
     let dir = TempDir::new("ivf_runs_ids");
     let (_, index_path, segment, _) = fixture(&dir, 4);
     let bytes = std::fs::read(&index_path).unwrap();
-    let layout = IvfLayout::open(&index_path).unwrap();
-    // The first id of the first non-empty list, made a copy of the second's.
-    let list = (0..NLIST).find(|&l| layout.list_len(l) >= 2).unwrap();
-    let at = layout.ids_range(list).start;
+    // Each layout is dropped before the file is rewritten: Windows refuses to write a
+    // file that is still mapped.
+    let at = {
+        let layout = IvfLayout::open(&index_path).unwrap();
+        // The first id of the first non-empty list, made a copy of the second's.
+        let list = (0..NLIST).find(|&l| layout.list_len(l) >= 2).unwrap();
+        layout.ids_range(list).start
+    };
     let mut twice = bytes.clone();
     twice.copy_within(at + 8..at + 16, at);
     std::fs::write(&index_path, &twice).unwrap();
     let layout = IvfLayout::open(&index_path).unwrap();
     let error = build_runs(&layout, &segment).unwrap_err().to_string();
     assert!(error.contains("twice"), "{error}");
+    drop(layout);
 
     let mut outside = bytes;
     outside[at..at + 8].copy_from_slice(&999i64.to_le_bytes());
