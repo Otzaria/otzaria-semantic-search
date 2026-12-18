@@ -428,7 +428,7 @@ def new_index(faiss, d: int, nlist: int):
 
 def from_base(faiss, base_path: Path, d: int, nlist: int | None):
     """An empty index with the base's trained quantizer and SQ ranges."""
-    base = faiss.downcast_index(faiss.read_index(str(base_path), faiss.IO_FLAG_MMAP_IFC))
+    base = faiss.read_index(str(base_path), faiss.IO_FLAG_MMAP_IFC)
     if not isinstance(base, faiss.IndexIVFScalarQuantizer):
         raise BuildError(f"{base_path}: a {type(base).__name__}, not an IndexIVFScalarQuantizer")
     if base.d != d:
@@ -461,7 +461,7 @@ def list_ids(faiss, index) -> list[np.ndarray]:
 
 def check_written(faiss, path: Path, n: int, d: int, nlist: int) -> np.ndarray:
     """Read the file back as a client would and check every slot is there once, ids ascending."""
-    index = faiss.downcast_index(faiss.read_index(str(path), faiss.IO_FLAG_MMAP_IFC))
+    index = faiss.read_index(str(path), faiss.IO_FLAG_MMAP_IFC)
     if index.ntotal != n or index.d != d or index.nlist != nlist or index.nprobe != min(NPROBE, nlist):
         raise BuildError(f"the written index holds {index.ntotal} x {index.d} in {index.nlist} lists, "
                          f"expected {n} x {d} in {nlist}, or its nprobe is not {NPROBE}")
