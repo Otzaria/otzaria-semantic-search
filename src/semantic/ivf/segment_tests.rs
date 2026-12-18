@@ -65,8 +65,10 @@ fn vectors_of(segment: &Segment) -> Vec<f32> {
         .flat_map(|slot| {
             segment
                 .vector(slot)
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -421,8 +423,10 @@ fn a_stale_or_damaged_rotation_is_refused() {
     let good = std::fs::read(&path).unwrap();
     let crc = u64::from_le_bytes(good[16..24].try_into().unwrap());
     let matrix: Vec<f32> = good[24..]
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     let d = DIM as u32;
     let nlist = NLIST as u32;

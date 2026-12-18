@@ -72,8 +72,10 @@ fn read_rotation(path: &Path, layout: &IvfLayout) -> Result<Box<[f32]>, VectorSt
         )));
     }
     let matrix: Box<[f32]> = bytes[ROT_HEADER..]
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().expect("four bytes")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     let off = (0..d)
         .flat_map(|i| (i..d).map(move |j| (i, j)))
