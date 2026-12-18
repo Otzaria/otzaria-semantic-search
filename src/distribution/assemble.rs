@@ -851,8 +851,30 @@ pub fn release_with_ivf(
             .as_str()
             .map(str::to_string)
     });
+    let index_digest = digest(index)?;
+    // A vectorless segment's vectors are one index's codes: it names that index, and that
+    // rotation, and its release may publish no other.
+    if let Some(binding) = segment.ivf_binding() {
+        let rotation_crc32 = rotation
+            .map(|path| {
+                std::fs::read(path)
+                    .map(|bytes| crc32fast::hash(&bytes))
+                    .map_err(|error| malformed(format!("{}: {error}", path.display())))
+            })
+            .transpose()?;
+        if hex(&binding.index_sha256) != index_digest.sha256
+            || rotation_crc32 != binding.rotated().then_some(binding.rotation_crc32)
+        {
+            return Err(malformed(format!(
+                "{} is vectorless, and {}{} not the index and rotation it names",
+                segment_path.display(),
+                index.display(),
+                rotation.map_or(String::new(), |path| format!(" with {}", path.display())),
+            )));
+        }
+    }
     manifest.ivf = Some(ReleaseIvf {
-        index: digest(index)?,
+        index: index_digest,
         nlist: layout.nlist() as u32,
         rotation: rotation.map(digest).transpose()?,
         base_segment_id,

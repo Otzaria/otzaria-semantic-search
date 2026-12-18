@@ -14,15 +14,25 @@
 //! ```
 //!
 //! They go with the segment's other files once no generation uses it.
+//!
+//! A **vectorless** segment's vectors are its index's codes, so for one the index is not
+//! optional: its release must publish the very index (and rotation) its `IVF_BINDING`
+//! names, and a generation holding it does not open until `install_ivf` has placed it — a
+//! clear refusal naming the missing index, and a delta's generation falls back to
+//! `PREVIOUS`. The segment is therefore found from the generation's document, not by
+//! opening the set, so the index can be installed into a set that cannot open without it.
 
 use super::files::{io_error, rename_into_place, segment_file, sync_set_dir, write_atomically};
-use super::files::{SetLock, SEGMENTS_DIR, STAGING_DIR};
+use super::files::{read_generation, read_pointer, SetLock, CURRENT, PREVIOUS};
+use super::files::{SEGMENTS_DIR, STAGING_DIR};
 use super::install::{copy_hashing, full_or_io, ReleaseManifest, ReleaseSegment};
-use super::{recover, SegmentSet};
+use super::recover;
 use crate::cancellation::CancellationToken;
 use crate::errors::{ArtifactError, SemanticSearchError};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::{build_runs, Runs};
+use crate::semantic::oxv::reader::Segment;
+use crate::semantic::versioning::hex;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -51,10 +61,12 @@ pub struct IvfInstallReport {
 ///
 /// # Errors
 ///
-/// [`ArtifactError::MetadataUnusable`] when the segment is not in the set's live
-/// generation or its release publishes no index; [`ArtifactError::PayloadChecksumFailed`]
-/// and [`ArtifactError::ManifestDisagreesWithPayload`] for files that are not the ones the
-/// manifest names, or an index that does not describe the segment;
+/// [`ArtifactError::MetadataUnusable`] when the segment is not in the generation `CURRENT`
+/// (or, when that does not read, `PREVIOUS`) names, or its release publishes no index;
+/// [`ArtifactError::PayloadChecksumFailed`] and
+/// [`ArtifactError::ManifestDisagreesWithPayload`] for files that are not the ones the
+/// manifest names, an index that does not describe the segment, or — for a vectorless
+/// segment — not the index and rotation it names;
 /// [`SemanticSearchError::Cancelled`]; I/O errors, nothing placed.
 pub fn install_ivf(
     dir: &Path,
@@ -63,16 +75,25 @@ pub fn install_ivf(
 ) -> Result<IvfInstallReport, SemanticSearchError> {
     let _lock = SetLock::take(dir)?;
     recover(dir)?;
-    let set = SegmentSet::open_unlocked(dir)?;
     let id = source.segment_id;
     let unusable = |reason: String| ArtifactError::MetadataUnusable {
         path: dir.display().to_string(),
         reason,
     };
-    let Some(seg) = set.document().segments.iter().position(|e| e.id == id) else {
-        return Err(unusable(format!("segment {id} is not in the set's live generation")).into());
-    };
-    let segment = &set.segments()[seg];
+    let entry = [CURRENT, PREVIOUS]
+        .into_iter()
+        .filter_map(|name| read_pointer(dir, name).ok().flatten())
+        .find_map(|pointer| read_generation(dir, &pointer).ok())
+        .and_then(|document| document.segments.into_iter().find(|entry| entry.id == id))
+        .ok_or_else(|| unusable(format!("segment {id} is not in the set's live generation")))?;
+    let segment = &Segment::open(&dir.join(&entry.file))?;
+    if hex(&segment.segment_id()) != id || segment.size() != entry.size {
+        return Err(unusable(format!(
+            "{} is not the segment {id} its generation names",
+            entry.file
+        ))
+        .into());
+    }
     let manifest_path = dir.join(SEGMENTS_DIR).join(format!("{id}.package.json"));
     let manifest: ReleaseManifest = fs::read(&manifest_path)
         .map_err(|error| error.to_string())
@@ -104,6 +125,26 @@ pub fn install_ivf(
             copy_checked(from, &rotation, expected, cancel)?;
         }
         let layout = IvfLayout::open(&index)?;
+        if let Some(binding) = segment.ivf_binding() {
+            let rotation_crc32 = match source.rotation {
+                Some(_) => Some(crc32fast::hash(
+                    &fs::read(&rotation)
+                        .map_err(io_error(format!("reading {}", rotation.display())))?,
+                )),
+                None => None,
+            };
+            if hex(&binding.index_sha256) != ivf.index.sha256
+                || layout.file_len() != binding.index_len
+                || layout.fingerprint() != binding.index_fingerprint
+                || rotation_crc32 != binding.rotated().then_some(binding.rotation_crc32)
+            {
+                return Err(disagree(format!(
+                    "segment {id} is vectorless, and its release's IVF index or rotation is \
+                     not the one it names"
+                ))
+                .into());
+            }
+        }
         if layout.nlist() != ivf.nlist as usize
             || layout.ntotal() != u64::from(segment.slot_count())
             || layout.dim() != segment.codec().dim()

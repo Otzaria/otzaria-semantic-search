@@ -433,3 +433,205 @@ fn reranked_a_full_base_scores_as_the_exact_scan_and_a_vectorless_one_as_before(
         }
     }
 }
+
+/// A base release, its index beside it, installed at `dir` with its index — the full base
+/// itself, or, `vectorless`, its stripped form — through `release_with_ivf` and
+/// `install_ivf`. Returns the installed segment's id.
+fn install_release(work: &TempDir, base: &Path, dir: &Path, vectorless: bool) -> String {
+    use crate::distribution::assemble::{release_with_ivf, RELEASE_FILE, SEGMENT_FILE};
+    use crate::semantic::segment_set::{install_ivf, IvfSource};
+    let full = Segment::open(base).unwrap();
+    let (index, _) = sidecar_paths(base);
+    if !index.exists() {
+        write_test_index(&index, DIM, NLIST, &decoded(&full));
+    }
+    let name = if vectorless { "vectorless" } else { "full" };
+    let release_dir = work.join(&format!("release-{name}"));
+    fs::create_dir_all(&release_dir).unwrap();
+    let (written, index) = if vectorless {
+        let stripped = strip_beside(&full, &release_dir).unwrap();
+        (stripped.segment, stripped.index)
+    } else {
+        let mut spec = spec(PackageKind::Base, 0, 1);
+        spec.identity_digest = identity().identity_digest();
+        let path = release_dir.join("full.oxv");
+        fs::copy(base, &path).unwrap();
+        let segment = Segment::open(&path).unwrap();
+        let written = crate::semantic::oxv::writer::WrittenSegment {
+            path: path.clone(),
+            size: segment.size(),
+            sha256: sha256_bytes(&fs::read(&path).unwrap()),
+            segment_id: segment.segment_id(),
+            spec,
+            counts: segment.counts(),
+            clipped_components: 0,
+        };
+        (written, index)
+    };
+    let segment_path = release_dir.join(SEGMENT_FILE);
+    fs::copy(&written.path, &segment_path).unwrap();
+    let manifest = ReleaseManifest::for_segment(
+        &written,
+        &identity(),
+        codec().params_sha256(),
+        test_provenance(),
+        "2026-12-18T00:00:00Z".to_string(),
+    );
+    let release = release_dir.join(RELEASE_FILE);
+    fs::write(&release, manifest.to_json()).unwrap();
+    let (manifest, _) = release_with_ivf(&release, &index, None, &release).unwrap();
+    install_package(
+        dir,
+        &InstallSource {
+            segment: &segment_path,
+            manifest_json: &fs::read_to_string(&release).unwrap(),
+        },
+        &InstallExpectation {
+            identity: identity(),
+            published_manifest_sha256: None,
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    if vectorless {
+        match SegmentSet::open(dir) {
+            Err(SemanticSearchError::VectorStore(VectorStoreError::OpenFailed { reason })) => {
+                assert!(
+                    reason.contains("keeps its vectors in its IVF index"),
+                    "{reason}"
+                )
+            }
+            other => panic!("a vectorless base opened without its index: {other:?}"),
+        }
+    }
+    install_ivf(
+        dir,
+        &IvfSource {
+            segment_id: &manifest.segment_id,
+            index: &index,
+            rotation: None,
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    manifest.segment_id
+}
+
+fn decoded(segment: &Segment) -> Vec<f32> {
+    (0..segment.slot_count())
+        .flat_map(|slot| {
+            segment
+                .vector(slot)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+/// A vectorless base is released with the index it names, installed, refused until its
+/// index is, and then answers as the full base released and installed with the same index.
+#[test]
+fn a_vectorless_release_installs_with_its_index_and_answers_as_the_full_one() {
+    let work = TempDir::new("vectorless_release");
+    let (full_dir, vectorless_dir) = (work.join("full"), work.join("vectorless"));
+    let [(base, _), _] = releases(&work);
+    install_release(&work, &base, &full_dir, false);
+    let id = install_release(&work, &base, &vectorless_dir, true);
+    let full = SegmentSet::open(&full_dir).unwrap();
+    let vectorless = SegmentSet::open(&vectorless_dir).unwrap();
+    assert!(!vectorless.segments()[0].has_vectors());
+    assert_eq!(hex(&vectorless.segments()[0].segment_id()), id);
+    let filter: BookSet = [book(1), book(5)].into_iter().collect();
+    let mut random = Random(13);
+    for books in [None, Some(&filter)] {
+        let query = random.unit(DIM);
+        assert_eq!(
+            scans(&full, &query, &request(50, books), &[]),
+            scans(&vectorless, &query, &request(50, books), &[])
+        );
+    }
+}
+
+/// Neither `release-ivf` nor `install_ivf` takes for a vectorless segment an index other
+/// than the one it names.
+#[test]
+fn a_vectorless_segment_takes_no_other_index() {
+    use crate::distribution::assemble::{release_with_ivf, RELEASE_FILE, SEGMENT_FILE};
+    use crate::semantic::segment_set::{install_ivf, IvfSource, ReleaseIvf, ReleaseSegment};
+    let work = TempDir::new("vectorless_other_index");
+    let [(base, _), _] = releases(&work);
+    let full = Segment::open(&base).unwrap();
+    let (index, _) = sidecar_paths(&base);
+    write_test_index(&index, DIM, NLIST, &decoded(&full));
+    let release_dir = work.join("release");
+    fs::create_dir_all(&release_dir).unwrap();
+    let stripped = strip_beside(&full, &release_dir).unwrap();
+    let other = work.join("other.ivf.faiss");
+    write_test_index(&other, DIM, NLIST / 2, &decoded(&full));
+
+    let segment_path = release_dir.join(SEGMENT_FILE);
+    fs::copy(&stripped.segment.path, &segment_path).unwrap();
+    let mut manifest = ReleaseManifest::for_segment(
+        &stripped.segment,
+        &identity(),
+        codec().params_sha256(),
+        test_provenance(),
+        "2026-12-18T00:00:00Z".to_string(),
+    );
+    let release = release_dir.join(RELEASE_FILE);
+    fs::write(&release, manifest.to_json()).unwrap();
+    let error = release_with_ivf(&release, &other, None, &release)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("vectorless"), "{error}");
+
+    // A manifest written by hand for the other index.
+    let bytes = fs::read(&other).unwrap();
+    manifest.ivf = Some(ReleaseIvf {
+        index: ReleaseSegment {
+            sha256: sha256_hex(&bytes),
+            size: bytes.len() as u64,
+        },
+        nlist: (NLIST / 2) as u32,
+        rotation: None,
+        base_segment_id: None,
+    });
+    let dir = work.join("vectors");
+    install_package(
+        &dir,
+        &InstallSource {
+            segment: &segment_path,
+            manifest_json: &manifest.to_json(),
+        },
+        &InstallExpectation {
+            identity: identity(),
+            published_manifest_sha256: None,
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let error = install_ivf(
+        &dir,
+        &IvfSource {
+            segment_id: &manifest.segment_id,
+            index: &other,
+            rotation: None,
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("vectorless"), "{error}");
+    assert!(
+        SegmentSet::open(&dir).is_err(),
+        "still nothing to search it by"
+    );
+}

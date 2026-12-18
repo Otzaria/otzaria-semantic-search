@@ -6,7 +6,7 @@ use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::testing::{random_books, spec, write_segment, Random, TempDir};
 use crate::semantic::segment_set::files::sha256_hex;
 use crate::semantic::segment_set::{
-    install_package, InstallExpectation, InstallSource, ReleaseIvf,
+    install_package, InstallExpectation, InstallSource, ReleaseIvf, SegmentSet,
 };
 use crate::semantic::versioning::{test_identity, test_provenance, IndexVersion, StoreIdentity};
 
