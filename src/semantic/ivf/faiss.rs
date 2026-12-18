@@ -589,8 +589,21 @@ pub(crate) fn write_test_index_trained_on(
     train: &[f32],
     vectors: &[f32],
 ) {
+    write_test_index_of(path, dim, &format!("IVF{nlist},SQ8"), train, vectors);
+}
+
+/// An inner-product index of the factory's `description` — `IVF8,SQ4`, `IVF8,PQ8` —
+/// trained on `train`, over `vectors`, ids = their positions.
+#[cfg(test)]
+pub(crate) fn write_test_index_of(
+    path: &Path,
+    dim: usize,
+    description: &str,
+    train: &[f32],
+    vectors: &[f32],
+) {
     let n = vectors.len() / dim;
-    let description = CString::new(format!("IVF{nlist},SQ8")).unwrap();
+    let description = CString::new(description).unwrap();
     let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
     let fname = path_cstring(path).unwrap();
     let mut raw = std::ptr::null_mut();

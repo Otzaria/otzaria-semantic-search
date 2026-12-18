@@ -21,6 +21,16 @@ pub(crate) struct Spec {
     pub direct_map: u8,
     /// Written as the header's ntotal instead of the lists' total.
     pub ntotal: Option<i64>,
+    /// An `IwPQ` index's product quantizer in place of the scalar one.
+    pub pq: Option<Pq>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Pq {
+    pub m: usize,
+    pub nbits: u64,
+    /// `m × 2^nbits` sub-centroids of `d / m` floats.
+    pub centroids: Vec<f32>,
 }
 
 impl Spec {
@@ -56,6 +66,46 @@ impl Spec {
             sparse: per_list.iter().filter(|&&n| n > 0).count() <= per_list.len() / 2,
             direct_map: 0,
             ntotal: None,
+            pq: None,
+        }
+    }
+
+    /// [`Self::random`] with 4-bit codes.
+    pub(crate) fn random_sq4(random: &mut Random, d: usize, per_list: &[usize]) -> Self {
+        let mut spec = Self::random(random, d, per_list);
+        spec.qtype = QT_4BIT;
+        spec.recode(random, d.div_ceil(2));
+        spec
+    }
+
+    /// [`Self::random`] as an `IndexIVFPQ` of `m` 8-bit sub-quantizers.
+    pub(crate) fn random_pq(random: &mut Random, d: usize, m: usize, per_list: &[usize]) -> Self {
+        let mut spec = Self::random(random, d, per_list);
+        spec.kind = *b"IwPQ";
+        spec.pq = Some(Pq {
+            m,
+            nbits: 8,
+            centroids: (0..d * 256).map(|_| random.signed() * 0.1).collect(),
+        });
+        spec.recode(random, m);
+        spec
+    }
+
+    fn recode(&mut self, random: &mut Random, code_size: usize) {
+        for list in &mut self.lists {
+            for (code, _) in list.iter_mut() {
+                *code = (0..code_size)
+                    .map(|_| (random.next() >> 56) as u8)
+                    .collect();
+            }
+        }
+    }
+
+    fn code_size(&self) -> usize {
+        match (&self.pq, self.qtype) {
+            (Some(pq), _) => pq.m,
+            (None, QT_4BIT) => self.d.div_ceil(2),
+            _ => self.d,
         }
     }
 
@@ -86,21 +136,32 @@ impl Spec {
         if self.direct_map == 2 {
             b.extend(0u64.to_le_bytes());
         }
-        b.extend(self.qtype.to_le_bytes());
-        b.extend(0i32.to_le_bytes());
-        b.extend(0f32.to_le_bytes());
-        b.extend((self.d as u64).to_le_bytes());
-        b.extend((self.d as u64).to_le_bytes());
-        b.extend(((self.vmin.len() + self.vdiff.len()) as u64).to_le_bytes());
-        self.vmin
-            .iter()
-            .chain(&self.vdiff)
-            .for_each(|x| b.extend(x.to_le_bytes()));
-        b.extend((self.d as u64).to_le_bytes());
-        b.push(u8::from(self.by_residual));
+        let code_size = self.code_size() as u64;
+        if let Some(pq) = &self.pq {
+            b.push(u8::from(self.by_residual));
+            b.extend(code_size.to_le_bytes());
+            b.extend((self.d as u64).to_le_bytes());
+            b.extend((pq.m as u64).to_le_bytes());
+            b.extend(pq.nbits.to_le_bytes());
+            b.extend((pq.centroids.len() as u64).to_le_bytes());
+            pq.centroids.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        } else {
+            b.extend(self.qtype.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(0f32.to_le_bytes());
+            b.extend((self.d as u64).to_le_bytes());
+            b.extend(code_size.to_le_bytes());
+            b.extend(((self.vmin.len() + self.vdiff.len()) as u64).to_le_bytes());
+            self.vmin
+                .iter()
+                .chain(&self.vdiff)
+                .for_each(|x| b.extend(x.to_le_bytes()));
+            b.extend(code_size.to_le_bytes());
+            b.push(u8::from(self.by_residual));
+        }
         b.extend(*b"ilar");
         b.extend((nlist as u64).to_le_bytes());
-        b.extend((self.d as u64).to_le_bytes());
+        b.extend(code_size.to_le_bytes());
         if self.sparse {
             b.extend(*b"sprs");
             let non_empty: Vec<usize> = (0..nlist).filter(|&l| !self.lists[l].is_empty()).collect();
@@ -129,17 +190,40 @@ impl Spec {
         path
     }
 
-    /// The inner product, decoded as FAISS decodes, in `f64`.
-    fn reference(&self, query: &[f32], list: usize, code: &[u8]) -> f64 {
+    /// The vector `code` decodes to in list `list`, as FAISS decodes it, in `f64`.
+    fn decoded(&self, list: usize, code: &[u8]) -> Vec<f64> {
         (0..self.d)
             .map(|i| {
-                let mut x = f64::from(self.vmin[i])
-                    + (f64::from(code[i]) + 0.5) / 255.0 * f64::from(self.vdiff[i]);
+                let mut x = match &self.pq {
+                    Some(pq) => {
+                        let dsub = self.d / pq.m;
+                        let (j, at) = (i / dsub, i % dsub);
+                        f64::from(pq.centroids[(j * 256 + usize::from(code[j])) * dsub + at])
+                    }
+                    None => {
+                        let (c, levels) = if self.qtype == QT_4BIT {
+                            ((code[i / 2] >> ((i & 1) * 4)) & 0xf, 15.0)
+                        } else {
+                            (code[i], 255.0)
+                        };
+                        f64::from(self.vmin[i])
+                            + (f64::from(c) + 0.5) / levels * f64::from(self.vdiff[i])
+                    }
+                };
                 if self.by_residual {
                     x += f64::from(self.centroids[list * self.d + i]);
                 }
-                f64::from(query[i]) * x
+                x
             })
+            .collect()
+    }
+
+    /// The inner product, decoded as FAISS decodes, in `f64`.
+    fn reference(&self, query: &[f32], list: usize, code: &[u8]) -> f64 {
+        self.decoded(list, code)
+            .iter()
+            .zip(query)
+            .map(|(x, q)| f64::from(*q) * x)
             .sum()
     }
 }
@@ -152,8 +236,11 @@ fn check_against(spec: &Spec, layout: &IvfLayout, random: &mut Random) {
         spec.lists.iter().map(Vec::len).sum::<usize>()
     );
     assert_eq!(layout.by_residual(), spec.by_residual);
-    assert_eq!(layout.vmin(), &spec.vmin[..]);
-    assert_eq!(layout.vdiff(), &spec.vdiff[..]);
+    assert_eq!(layout.code_size(), spec.code_size());
+    if spec.pq.is_none() {
+        assert_eq!(layout.vmin(), &spec.vmin[..]);
+        assert_eq!(layout.vdiff(), &spec.vdiff[..]);
+    }
     for (l, list) in spec.lists.iter().enumerate() {
         assert_eq!(
             layout.centroid(l),
@@ -181,6 +268,15 @@ fn check_against(spec: &Spec, layout: &IvfLayout, random: &mut Random) {
                 );
             }
         }
+        for (offset, (code, _)) in list.iter().enumerate() {
+            let mut out = vec![0f32; spec.d];
+            layout.decode(l, offset, &mut out);
+            for (x, want) in out.iter().zip(spec.decoded(l, code)) {
+                assert!((f64::from(*x) - want).abs() < 1e-6, "{x} vs {want}");
+            }
+            let one = scorer.score_one(l, offset);
+            assert!((f64::from(one) - spec.reference(&query, l, code)).abs() < 1e-5);
+        }
     }
 }
 
@@ -205,6 +301,78 @@ fn sparse_sizes_a_hashtable_direct_map_and_plain_codes_read_too() {
     spec.direct_map = 2;
     let layout = IvfLayout::open(&spec.write(&dir, "sparse.faiss")).unwrap();
     check_against(&spec, &layout, &mut random);
+}
+
+#[test]
+fn four_bit_codes_read_back_and_score_as_faiss_decodes_them() {
+    let dir = TempDir::new("ivf_layout_sq4");
+    let mut random = Random(21);
+    // An odd width: the last byte's high half is unused.
+    let spec = Spec::random_sq4(&mut random, 37, &[3, 0, 5, 1, 7, 2]);
+    let layout = IvfLayout::open(&spec.write(&dir, "sq4.faiss")).unwrap();
+    assert_eq!(layout.kind(), CodeKind::Sq4);
+    assert_eq!(layout.code_size(), 19);
+    check_against(&spec, &layout, &mut random);
+    let mut sparse = Spec::random_sq4(&mut random, 8, &[0, 4, 0, 0, 0, 2, 0, 0]);
+    sparse.by_residual = false;
+    let layout = IvfLayout::open(&sparse.write(&dir, "sq4s.faiss")).unwrap();
+    check_against(&sparse, &layout, &mut random);
+}
+
+#[test]
+fn product_codes_read_back_and_score_as_faiss_decodes_them() {
+    let dir = TempDir::new("ivf_layout_pq");
+    let mut random = Random(22);
+    let spec = Spec::random_pq(&mut random, 24, 6, &[3, 0, 5, 1, 7, 2]);
+    let layout = IvfLayout::open(&spec.write(&dir, "pq.faiss")).unwrap();
+    assert_eq!(layout.kind(), CodeKind::Pq { m: 6 });
+    assert_eq!(layout.code_size(), 6);
+    assert!(layout.vmin().is_empty());
+    assert_eq!(layout.pq_centroid_bytes().len(), 24 * 256 * 4);
+    check_against(&spec, &layout, &mut random);
+    let mut plain = Spec::random_pq(&mut random, 8, 4, &[0, 4, 0, 0, 0, 2, 0, 0]);
+    plain.by_residual = false;
+    plain.direct_map = 2;
+    let layout = IvfLayout::open(&plain.write(&dir, "pqs.faiss")).unwrap();
+    check_against(&plain, &layout, &mut random);
+}
+
+#[test]
+fn only_eight_bit_codes_score_alone_and_candidates_grow_with_coarser_codes() {
+    assert!(CodeKind::Sq8.scores_alone());
+    assert!(!CodeKind::Sq4.scores_alone());
+    assert!(!CodeKind::Pq { m: 64 }.scores_alone());
+    assert_eq!(CodeKind::Sq8.candidates(10), 74);
+    assert_eq!(CodeKind::Sq8.candidates(80), 320);
+    assert_eq!(CodeKind::Sq4.candidates(10), 320);
+    assert_eq!(CodeKind::Sq4.candidates(100), 400);
+    assert_eq!(CodeKind::Pq { m: 64 }.candidates(80), 1000);
+    assert_eq!(CodeKind::Pq { m: 64 }.candidates(100), 1200);
+    assert_eq!(CodeKind::Sq8.candidates(usize::MAX), usize::MAX);
+    assert_eq!(CodeKind::Pq { m: 64 }.to_string(), "PQ64");
+}
+
+#[test]
+fn indexes_on_one_quantizer_are_told_apart_from_others() {
+    let dir = TempDir::new("ivf_layout_same");
+    let mut random = Random(23);
+    let base = Spec::random_pq(&mut random, 8, 4, &[2, 3, 1]);
+    let mut delta = base.clone();
+    delta.lists = vec![vec![], vec![(vec![1, 2, 3, 4], 0)], vec![]];
+    let open = |spec: &Spec, name: &str| IvfLayout::open(&spec.write(&dir, name)).unwrap();
+    let (a, b) = (open(&base, "a.faiss"), open(&delta, "b.faiss"));
+    assert!(a.same_quantizer(&b) && b.same_quantizer(&a));
+    assert_ne!(a.fingerprint(), b.fingerprint());
+    let mut other = base.clone();
+    other.pq.as_mut().unwrap().centroids[5] += 0.5;
+    assert!(!a.same_quantizer(&open(&other, "c.faiss")));
+    let sq = Spec::random(&mut random, 8, &[2, 3, 1]);
+    let mut sq4 = sq.clone();
+    sq4.qtype = QT_4BIT;
+    sq4.recode(&mut random, 4);
+    let (sq, sq4) = (open(&sq, "d.faiss"), open(&sq4, "e.faiss"));
+    assert!(!sq.same_quantizer(&sq4) && !a.same_quantizer(&sq));
+    assert_ne!(sq.fingerprint(), sq4.fingerprint());
 }
 
 #[test]
@@ -294,6 +462,18 @@ fn every_other_index_and_every_damage_is_refused() {
             "not an IndexIVFScalarQuantizer",
         ),
         (
+            {
+                let mut spec = Spec::random_pq(&mut random, 8, 4, &[2, 3]);
+                spec.pq.as_mut().unwrap().nbits = 4;
+                spec
+            },
+            "only 8-bit ones",
+        ),
+        (
+            Spec::random_pq(&mut random, 8, 1, &[2, 3]),
+            "under the two bits a dimension",
+        ),
+        (
             Spec {
                 quantizer: *b"IxF2",
                 ..good.clone()
@@ -305,7 +485,7 @@ fn every_other_index_and_every_damage_is_refused() {
                 qtype: 2,
                 ..good.clone()
             },
-            "only QT_8bit",
+            "only QT_8bit (0) and QT_4bit (1)",
         ),
         (
             Spec {
@@ -361,6 +541,22 @@ fn every_other_index_and_every_damage_is_refused() {
             "runs past",
         ),
         (good.bytes()[..40].to_vec(), "runs past"),
+        (
+            {
+                let mut spec = Spec::random_pq(&mut random, 8, 4, &[2, 3]);
+                spec.pq.as_mut().unwrap().centroids.pop();
+                spec.bytes()
+            },
+            "the product quantizer holds",
+        ),
+        (
+            {
+                let mut spec = Spec::random_pq(&mut random, 8, 3, &[2, 3]);
+                spec.pq.as_mut().unwrap().m = 3;
+                spec.bytes()
+            },
+            "splits dimension 8 into 3",
+        ),
     ];
     for (bytes, words) in corrupt {
         let (is_unsupported, reason) = refusal(&dir, &bytes);
@@ -390,8 +586,8 @@ fn floats(value: &serde_json::Value) -> Vec<f32> {
         .collect()
 }
 
-/// The indexes Python FAISS 1.16.1 wrote (`tools/make_ivf_fixture.py`) read as it reads
-/// them, and score as it scores.
+/// The indexes Python FAISS 1.16.1 wrote (`tools/make_ivf_fixture.py`) — 8-bit, 4-bit and
+/// product codes — read as it reads them, and score as it scores.
 #[test]
 fn files_faiss_wrote_read_and_score_as_faiss_does() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ivf_fixture");
@@ -399,17 +595,27 @@ fn files_faiss_wrote_read_and_score_as_faiss_does() {
         serde_json::from_str(&std::fs::read_to_string(root.join("expected.json")).unwrap())
             .unwrap();
     let queries = floats(&expected["queries"]);
-    for name in ["dense", "sparse"] {
+    for (name, kind) in [
+        ("dense", CodeKind::Sq8),
+        ("sparse", CodeKind::Sq8),
+        ("sq4", CodeKind::Sq4),
+        ("pq", CodeKind::Pq { m: 6 }),
+    ] {
         let e = &expected[name];
         let layout = IvfLayout::open(&root.join(format!("{name}.faiss"))).unwrap();
         let d = layout.dim();
+        assert_eq!(layout.kind(), kind);
         assert_eq!(d as u64, e["d"].as_u64().unwrap());
         assert_eq!(layout.nlist() as u64, e["nlist"].as_u64().unwrap());
         assert_eq!(layout.ntotal(), e["ntotal"].as_u64().unwrap());
         assert!(layout.by_residual());
-        let trained = floats(&e["trained"]);
-        assert_eq!(layout.vmin(), &trained[..d]);
-        assert_eq!(layout.vdiff(), &trained[d..]);
+        if let CodeKind::Pq { m } = kind {
+            assert_eq!(e["pq"]["M"].as_u64(), Some(m as u64));
+        } else {
+            let trained = floats(&e["trained"]);
+            assert_eq!(layout.vmin(), &trained[..d]);
+            assert_eq!(layout.vdiff(), &trained[d..]);
+        }
         let centroids = floats(&e["centroids"]);
         let mut place = std::collections::HashMap::new();
         for list in 0..layout.nlist() {

@@ -1,8 +1,9 @@
 //! An index for a segment made of other segments' slots — a compaction's — from their
 //! indexes, without FAISS and without training: when every source index is on one
-//! quantizer (the same centroids and scalar-quantizer ranges, as a delta built with
-//! `--base-index` is on its base's), a slot's 8-bit code is the same in any of them, so
-//! each new slot's code is copied from the list it was in, under its new id.
+//! quantizer (the same code, centroids and scalar ranges or sub-quantizers, as a delta built
+//! with `--base-index` is on its base's — [`IvfLayout::same_quantizer`]), a slot's code is
+//! the same in any of them, so each new slot's code is copied from the list it was in, under
+//! its new id.
 //!
 //! The file is what FAISS writes for the index: the sources' bytes up to their inverted
 //! lists with the vector count changed, then the lists (sizes `full`), ids ascending in
@@ -38,15 +39,9 @@ pub fn write_merged(
         return Err(refuse("there are none".to_string()));
     };
     let nlist = first.nlist();
-    let d = first.dim();
+    let size = first.code_size();
     for source in &sources[1..] {
-        let same = source.dim() == d
-            && source.nlist() == nlist
-            && source.by_residual() == first.by_residual()
-            && source.vmin() == first.vmin()
-            && source.vdiff() == first.vdiff()
-            && (0..nlist).all(|list| source.centroid_bytes(list) == first.centroid_bytes(list));
-        if !same {
+        if source.nlist() != nlist || !source.same_quantizer(first) {
             return Err(refuse(format!(
                 "{} and {} are not on one quantizer",
                 first.path().display(),
@@ -92,7 +87,7 @@ pub fn write_merged(
     write(&head)?;
     write(b"ilar")?;
     write(&(nlist as u64).to_le_bytes())?;
-    write(&(d as u64).to_le_bytes())?;
+    write(&(size as u64).to_le_bytes())?;
     write(b"full")?;
     write(&(nlist as u64).to_le_bytes())?;
     for list in &lists {
@@ -100,8 +95,8 @@ pub fn write_merged(
     }
     for (list, entries) in lists.iter().enumerate() {
         for &(_, seg, offset) in entries {
-            let at = offset as usize * d;
-            write(&sources[seg as usize].codes(list)[at..at + d])?;
+            let at = offset as usize * size;
+            write(&sources[seg as usize].codes(list)[at..at + size])?;
         }
         for &(new, _, _) in entries {
             write(&i64::from(new).to_le_bytes())?;

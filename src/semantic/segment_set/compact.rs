@@ -166,23 +166,33 @@ pub fn compact(
     // index to search it by — so the compaction is refused.
     let carried = match set.segments().iter().find(|segment| !segment.has_vectors()) {
         None => None,
-        Some(vectorless) => Some(carry_sources(set.segments()).map_err(|reason| {
-            VectorStoreError::CommitFailed {
-                reason: format!(
-                    "{} cannot be compacted: segment {} keeps its vectors in its IVF index, and \
-                     the indexes cannot be carried over to the compacted segment: {reason}",
-                    dir.display(),
-                    vectorless.path().display()
-                ),
-            }
-        })?),
+        Some(vectorless) => Some(
+            carry_sources(set.segments())
+                .and_then(|carried| {
+                    let kind = carried.layouts[0].kind();
+                    if kind.scores_alone() {
+                        Ok(carried)
+                    } else {
+                        Err(format!("{kind} codes cannot keep a segment's vectors"))
+                    }
+                })
+                .map_err(|reason| VectorStoreError::CommitFailed {
+                    reason: format!(
+                        "{} cannot be compacted: segment {} keeps its vectors in its IVF index, \
+                         and the indexes cannot be carried over to the compacted segment: \
+                         {reason}",
+                        dir.display(),
+                        vectorless.path().display()
+                    ),
+                })?,
+        ),
     };
 
     let codec = set.codec().clone();
     let width = codec.bytes_per_vector() as u64 + if codec.has_vector_scales() { 4 } else { 0 };
     let index_width = carried
         .as_ref()
-        .map_or(0, |carried| carried.layouts[0].dim() as u64 + 8);
+        .map_or(0, |carried| carried.layouts[0].code_size() as u64 + 8);
     let estimate = info.slots_live * (width + index_width + 20) + (64 << 10);
     let needed = (estimate as f64 * policy.min_free_space_factor) as u64;
     if let Some(available) = space::available(dir) {
@@ -589,14 +599,10 @@ fn carry_sources(sources: &[Segment]) -> Result<Carried, String> {
         .collect::<Result<Vec<_>, String>>()?;
     let first = &layouts[0];
     let nlist = first.nlist();
-    if let Some(other) = layouts.iter().find(|layout| {
-        layout.dim() != first.dim()
-            || layout.nlist() != nlist
-            || layout.by_residual() != first.by_residual()
-            || layout.vmin() != first.vmin()
-            || layout.vdiff() != first.vdiff()
-            || (0..nlist).any(|list| layout.centroid_bytes(list) != first.centroid_bytes(list))
-    }) {
+    if let Some(other) = layouts
+        .iter()
+        .find(|layout| layout.nlist() != nlist || !layout.same_quantizer(first))
+    {
         return Err(format!(
             "{} and {} are not on one quantizer",
             first.path().display(),
@@ -722,7 +728,7 @@ fn carry_ivf(
     let started = Instant::now();
     let carried = (|| -> Result<(), String> {
         let carried = carry_sources(sources)?;
-        let width = carried.layouts[0].dim() as u64 + 8;
+        let width = carried.layouts[0].code_size() as u64 + 8;
         let needed = order.len() as u64 * width + (64 << 20);
         if space::available(dir).is_some_and(|available| available < needed) {
             return Err(format!("{needed} bytes are not free"));

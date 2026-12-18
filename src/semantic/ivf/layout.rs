@@ -1,29 +1,33 @@
-//! A FAISS `IndexIVFScalarQuantizer` file read in place: where each inverted list's codes and
-//! ids lie, the coarse centroids, and the scalar quantizer's ranges — what a search needs
-//! that FAISS's C API does not hand out.
+//! A FAISS IVF index file read in place: where each inverted list's codes and ids lie, the
+//! coarse centroids, and how a code decodes — what a search needs that FAISS's C API does
+//! not hand out.
 //!
-//! The file is what FAISS 1.16.1's `write_index` writes for that index (`index_write.cpp`):
+//! Three codes are read ([`CodeKind`]): an `IndexIVFScalarQuantizer` of 8-bit (`QT_8bit`)
+//! or 4-bit (`QT_4bit`) non-uniform codes, and an `IndexIVFPQ` of 8-bit sub-quantizers. The
+//! file is what FAISS 1.16.1's `write_index` writes for them (`index_write.cpp`):
 //! little-endian, every field unaligned, in this order.
 //!
 //! ```text
-//! "IwSq"
+//! "IwSq" | "IwPQ"
 //! header      d i32, ntotal i64, 2 × i64 unused, is_trained u8, metric i32
 //! nlist u64, nprobe u64
 //! quantizer   "IxFI", header (ntotal = nlist), u64 nlist·d, nlist·d × f32
 //! direct map  type u8, u64 n, n × i64 [, u64 m, m × (i64, i64) for a hashtable]
-//! SQ          qtype i32, rangestat i32, rangestat_arg f32, d u64, code_size u64,
-//!             u64 2·d, vmin[d] f32, vdiff[d] f32
-//! code_size u64, by_residual u8
+//! "IwSq":     SQ    qtype i32, rangestat i32, rangestat_arg f32, d u64, code_size u64,
+//!                   u64 2·d, vmin[d] f32, vdiff[d] f32
+//!             code_size u64, by_residual u8
+//! "IwPQ":     by_residual u8, code_size u64
+//!             PQ    d u64, M u64, nbits u64, u64 d·2^nbits, centroids f32
+//!                   (sub-quantizer m's centroid c is floats ((m·2^nbits) + c)·d/M, d/M wide)
 //! "ilar", nlist u64, code_size u64, then the list sizes:
 //!   "full", u64 nlist, nlist × u64           (more than half the lists non-empty)
 //!   "sprs", u64 2k, k × (list u64, size u64)  (otherwise; a list not named is empty)
 //! then each non-empty list in turn: size × code_size code bytes, size × i64 ids
 //! ```
 //!
-//! Only 8-bit non-uniform codes (`QT_8bit`) under inner product are read. Another index,
-//! quantizer, code or metric is refused as unsupported; a length that does not add up, a
-//! list outside the file or a byte after the last one, as corruption. Nothing is copied but
-//! the list table and the quantizer's ranges.
+//! Another index, quantizer, code or metric is refused as unsupported; a length that does not
+//! add up, a list outside the file or a byte after the last one, as corruption. Nothing is
+//! copied but the list table and the scalar quantizer's ranges.
 
 use crate::errors::VectorStoreError;
 use crate::semantic::ivf::runs::Run;
@@ -35,9 +39,88 @@ use std::path::{Path, PathBuf};
 
 /// FAISS's `METRIC_INNER_PRODUCT`, the only metric read.
 pub const METRIC_INNER_PRODUCT: i32 = 0;
-/// FAISS's `ScalarQuantizer::QT_8bit`, the only code read: a byte per component, with a
-/// range of its own per dimension.
+/// FAISS's `ScalarQuantizer::QT_8bit`: a byte per component, with a range of its own per
+/// dimension.
 pub const QT_8BIT: i32 = 0;
+/// FAISS's `ScalarQuantizer::QT_4bit`: four bits per component, two to a byte, the even one
+/// low, with a range of its own per dimension.
+pub const QT_4BIT: i32 = 1;
+/// The bits of a product quantizer's sub-code read: one byte each.
+pub const PQ_NBITS: u64 = 8;
+const PQ_KSUB: usize = 1 << PQ_NBITS;
+
+/// How an index codes its vectors.
+///
+/// Only [`CodeKind::Sq8`] is fine enough to rank slots by alone. The others only pick
+/// candidates: a segment that keeps its VECTORS rescores them from those, and no segment
+/// leaves its vectors to them ([`CodeKind::scores_alone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeKind {
+    /// `QT_8bit`: `d` bytes a vector.
+    Sq8,
+    /// `QT_4bit`: `⌈d / 2⌉` bytes a vector.
+    Sq4,
+    /// A product quantizer of `m` 8-bit sub-codes: `m` bytes a vector.
+    Pq { m: usize },
+}
+
+impl CodeKind {
+    /// Whether a slot's code is a fine enough score for a search to rank it by — what a
+    /// vectorless segment, or one searched without rescoring, relies on. Measured on the
+    /// real library (11.5M vectors of 256 dimensions, `nprobe` 64, recall against the f32
+    /// truth), SQ4's own scores reach only recall@10 / @80 of 0.815 / 0.864, and PQ64's
+    /// 0.711 / 0.786.
+    pub fn scores_alone(self) -> bool {
+        matches!(self, Self::Sq8)
+    }
+
+    /// How many candidates a search for the best `k` takes from an index of these codes,
+    /// before deletes, penalties and — for a segment that keeps its VECTORS and rescores
+    /// them — the exact scores pick its best `k` from them. More than `k` even for SQ8: a
+    /// window penalty can push raw leaders out of the top `k`, so it is applied to more
+    /// than `k` before they are cut.
+    ///
+    /// The coarser the code, the further down its own ranking the true neighbours fall,
+    /// so the more it must hand over. Measured on the real library as above, every
+    /// candidate rescored from today's int8 vectors (whose exact scan reaches 0.9966 /
+    /// 0.9949), recall@10 / @80:
+    ///
+    /// * SQ8 (3.05 GB): 200 candidates 0.9950 / 0.9923. `max(4k, k + 64)`.
+    /// * SQ4 (1.57 GB): 200 → 0.9950 / 0.9890, 320 → 0.9950 / 0.9922. `max(4k, 320)`.
+    /// * PQ64 (0.83 GB): 320 → 0.9950 / 0.9849, 640 → 0.9950 / 0.9917, 1000 → 0.9950 /
+    ///   0.9923. `max(12k, 1000)`.
+    pub fn candidates(self, k: usize) -> usize {
+        match self {
+            Self::Sq8 => k.saturating_mul(4).max(k.saturating_add(64)),
+            Self::Sq4 => k.saturating_mul(4).max(320),
+            Self::Pq { .. } => k.saturating_mul(12).max(1000),
+        }
+    }
+}
+
+impl std::fmt::Display for CodeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sq8 => f.write_str("SQ8"),
+            Self::Sq4 => f.write_str("SQ4"),
+            Self::Pq { m } => write!(f, "PQ{m}"),
+        }
+    }
+}
+
+/// What turns a code back into a vector.
+enum Quantizer {
+    /// Component `i` of code `c` is `vmin[i] + (c_i + 0.5) / levels · vdiff[i]`, `levels`
+    /// 255 for [`CodeKind::Sq8`] and 15 for [`CodeKind::Sq4`].
+    Scalar {
+        kind: CodeKind,
+        vmin: Box<[f32]>,
+        vdiff: Box<[f32]>,
+    },
+    /// Sub-vector `j` of code `c` is sub-quantizer `j`'s centroid `c_j`: the file's floats in
+    /// `centroids`, `m × 256 × d / m` of them.
+    Product { m: usize, centroids: Range<usize> },
+}
 
 /// One inverted list: `len` codes of the index's `code_size` bytes from `start`, then its
 /// `len` ids.
@@ -47,7 +130,7 @@ struct List {
     len: usize,
 }
 
-/// A mapped, checked IVF-SQ8 index file.
+/// A mapped, checked IVF index file.
 pub struct IvfLayout {
     path: PathBuf,
     map: Mmap,
@@ -56,8 +139,8 @@ pub struct IvfLayout {
     nprobe: u64,
     by_residual: bool,
     centroids: Range<usize>,
-    vmin: Box<[f32]>,
-    vdiff: Box<[f32]>,
+    quantizer: Quantizer,
+    code_size: usize,
     lists: Box<[List]>,
     /// Where the inverted lists' table starts: every byte before it is the trained index.
     lists_at: usize,
@@ -72,6 +155,7 @@ impl std::fmt::Debug for IvfLayout {
             .field("d", &self.d)
             .field("ntotal", &self.ntotal)
             .field("nlist", &self.lists.len())
+            .field("codes", &self.kind())
             .finish_non_exhaustive()
     }
 }
@@ -210,6 +294,102 @@ fn printable(code: [u8; 4]) -> String {
         .collect()
 }
 
+/// An `IwSq` index's scalar quantizer, code size and `by_residual`: `QT_8bit` or `QT_4bit`.
+fn scalar_quantizer(c: &mut Cursor, map: &[u8], d: usize) -> Parsed<(Quantizer, usize, bool)> {
+    let qtype = c.i32("the scalar quantizer's type")?;
+    let (kind, code_size) = match qtype {
+        QT_8BIT => (CodeKind::Sq8, d),
+        QT_4BIT => (CodeKind::Sq4, d.div_ceil(2)),
+        _ => {
+            return unsupported(format!(
+                "its scalar quantizer has type {qtype}, and only QT_8bit ({QT_8BIT}) and \
+                 QT_4bit ({QT_4BIT}) are read"
+            ))
+        }
+    };
+    let rangestat = c.i32("the scalar quantizer's range statistic")?;
+    if !(0..=3).contains(&rangestat) {
+        return corrupt(format!("the range statistic is {rangestat}"));
+    }
+    c.f32("the range statistic's argument")?;
+    let sq_d = c.u64("the scalar quantizer's dimension")?;
+    let sq_code_size = c.u64("the scalar quantizer's code size")?;
+    if sq_d != d as u64 || sq_code_size != code_size as u64 {
+        return corrupt(format!(
+            "the scalar quantizer has dimension {sq_d} and code size {sq_code_size}, for \
+             {kind} codes of dimension {d}"
+        ));
+    }
+    let (trained, ranges) = c.vector(4, "the scalar quantizer's ranges")?;
+    if trained != 2 * d as u64 {
+        return corrupt(format!(
+            "the scalar quantizer holds {trained} trained values, not 2 × {d}"
+        ));
+    }
+    let floats: Vec<f32> = map[ranges]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    if floats.iter().any(|x| !x.is_finite()) {
+        return corrupt("the scalar quantizer's ranges are not all finite");
+    }
+    let (vmin, vdiff) = floats.split_at(d);
+    let index_code_size = c.u64("the code size")?;
+    if index_code_size != code_size as u64 {
+        return corrupt(format!(
+            "the code size is {index_code_size}, not {code_size}"
+        ));
+    }
+    let by_residual = c.bool("by_residual")?;
+    let quantizer = Quantizer::Scalar {
+        kind,
+        vmin: vmin.into(),
+        vdiff: vdiff.into(),
+    };
+    Ok((quantizer, code_size, by_residual))
+}
+
+/// An `IwPQ` index's product quantizer, code size and `by_residual`: 8-bit sub-codes, at
+/// least two bits a dimension — fewer pick candidates too poorly to be worth reading.
+fn product_quantizer(c: &mut Cursor, d: usize) -> Parsed<(Quantizer, usize, bool)> {
+    let by_residual = c.bool("by_residual")?;
+    let code_size = c.u64("the code size")?;
+    let pq_d = c.u64("the product quantizer's dimension")?;
+    let m = c.u64("the product quantizer's sub-quantizers")?;
+    let nbits = c.u64("the product quantizer's bits")?;
+    if pq_d != d as u64 || m == 0 || !(d as u64).is_multiple_of(m) {
+        return corrupt(format!(
+            "the product quantizer splits dimension {pq_d} into {m}, for an index of \
+             dimension {d}"
+        ));
+    }
+    if nbits != PQ_NBITS {
+        return unsupported(format!(
+            "its product quantizer has {nbits}-bit sub-codes, and only {PQ_NBITS}-bit ones are \
+             read"
+        ));
+    }
+    if m * PQ_NBITS < 2 * d as u64 {
+        return unsupported(format!(
+            "its product quantizer codes {d} dimensions in {m} bytes, under the two bits a \
+             dimension read"
+        ));
+    }
+    if code_size != m {
+        return corrupt(format!("the code size is {code_size}, not {m}"));
+    }
+    let (floats, centroids) = c.vector(4, "the product quantizer's centroids")?;
+    if floats != d as u64 * PQ_KSUB as u64 {
+        return corrupt(format!(
+            "the product quantizer holds {floats} floats, not {d} × {PQ_KSUB}"
+        ));
+    }
+    let m = m as usize;
+    Ok((Quantizer::Product { m, centroids }, m, by_residual))
+}
+
 impl IvfLayout {
     /// Map `path` read-only and check every field and length of the index.
     ///
@@ -247,12 +427,17 @@ impl IvfLayout {
     fn parse(path: &Path, map: Mmap) -> Parsed<Self> {
         let mut c = Cursor { bytes: &map, at: 0 };
         let kind = c.fourcc("the index type")?;
-        if &kind != b"IwSq" {
-            return unsupported(format!(
-                "it is a FAISS \"{}\" index, not an IndexIVFScalarQuantizer (\"IwSq\")",
-                printable(kind)
-            ));
-        }
+        let product = match &kind {
+            b"IwSq" => false,
+            b"IwPQ" => true,
+            _ => {
+                return unsupported(format!(
+                    "it is a FAISS \"{}\" index, not an IndexIVFScalarQuantizer (\"IwSq\") or \
+                     IndexIVFPQ (\"IwPQ\")",
+                    printable(kind)
+                ))
+            }
+        };
         let top = header(&mut c, "the index header")?;
         if !top.is_trained {
             return corrupt("the index is not trained");
@@ -303,47 +488,11 @@ impl IvfLayout {
             other => return corrupt(format!("the direct map's type is {other}")),
         }
 
-        let qtype = c.i32("the scalar quantizer's type")?;
-        if qtype != QT_8BIT {
-            return unsupported(format!(
-                "its scalar quantizer has type {qtype}, and only QT_8bit ({QT_8BIT}) is read"
-            ));
-        }
-        let rangestat = c.i32("the scalar quantizer's range statistic")?;
-        if !(0..=3).contains(&rangestat) {
-            return corrupt(format!("the range statistic is {rangestat}"));
-        }
-        c.f32("the range statistic's argument")?;
-        let sq_d = c.u64("the scalar quantizer's dimension")?;
-        let sq_code_size = c.u64("the scalar quantizer's code size")?;
-        if sq_d != d as u64 || sq_code_size != d as u64 {
-            return corrupt(format!(
-                "the scalar quantizer has dimension {sq_d} and code size {sq_code_size}, for \
-                 an index of dimension {d}"
-            ));
-        }
-        let (trained, ranges) = c.vector(4, "the scalar quantizer's ranges")?;
-        if trained != 2 * d as u64 {
-            return corrupt(format!(
-                "the scalar quantizer holds {trained} trained values, not 2 × {d}"
-            ));
-        }
-        let floats: Vec<f32> = map[ranges]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
-        if floats.iter().any(|x| !x.is_finite()) {
-            return corrupt("the scalar quantizer's ranges are not all finite");
-        }
-        let (vmin, vdiff) = floats.split_at(d);
-
-        let code_size = c.u64("the code size")?;
-        if code_size != d as u64 {
-            return corrupt(format!("the code size is {code_size}, not {d}"));
-        }
-        let by_residual = c.bool("by_residual")?;
+        let (quantizer, code_size, by_residual) = if product {
+            product_quantizer(&mut c, d)?
+        } else {
+            scalar_quantizer(&mut c, &map, d)?
+        };
 
         let lists_at = c.at;
         let lists = c.fourcc("the inverted lists' type")?;
@@ -355,7 +504,7 @@ impl IvfLayout {
         }
         let il_nlist = c.u64("the inverted lists' count")?;
         let il_code_size = c.u64("the inverted lists' code size")?;
-        if il_nlist != nlist || il_code_size != code_size {
+        if il_nlist != nlist || il_code_size != code_size as u64 {
             return corrupt(format!(
                 "the inverted lists are {il_nlist} of code size {il_code_size}, for {nlist} \
                  of {code_size}"
@@ -400,7 +549,7 @@ impl IvfLayout {
         }
         let mut total = 0u64;
         let mut table = Vec::with_capacity(nlist_usize);
-        let row = code_size + 8;
+        let row = code_size as u64 + 8;
         for (list, &size) in sizes.iter().enumerate() {
             let Some(bytes) = size.checked_mul(row) else {
                 return corrupt(format!("list {list} declares {size} vectors"));
@@ -432,8 +581,8 @@ impl IvfLayout {
             nprobe,
             by_residual,
             centroids,
-            vmin: vmin.into(),
-            vdiff: vdiff.into(),
+            quantizer,
+            code_size,
             lists: table.into(),
             lists_at,
             no_direct_map,
@@ -450,18 +599,52 @@ impl IvfLayout {
             return None;
         }
         let mut head = self.map[..self.lists_at].to_vec();
-        // "IwSq", d i32, then ntotal i64.
+        // The index type, d i32, then ntotal i64.
         head[8..16].copy_from_slice(&(ntotal as i64).to_le_bytes());
         Some(head)
+    }
+
+    /// Whether `other` codes every vector as this index does: the same code, coarse
+    /// centroids, scalar ranges or sub-quantizer centroids, and residual encoding — so a
+    /// slot's code in one is its code in the other, list for list.
+    pub fn same_quantizer(&self, other: &IvfLayout) -> bool {
+        let trained = match (&self.quantizer, &other.quantizer) {
+            (
+                Quantizer::Scalar { kind, vmin, vdiff },
+                Quantizer::Scalar {
+                    kind: other_kind,
+                    vmin: other_vmin,
+                    vdiff: other_vdiff,
+                },
+            ) => kind == other_kind && vmin == other_vmin && vdiff == other_vdiff,
+            (
+                Quantizer::Product { m, centroids },
+                Quantizer::Product {
+                    m: other_m,
+                    centroids: other_centroids,
+                },
+            ) => m == other_m && self.map[centroids.clone()] == other.map[other_centroids.clone()],
+            _ => false,
+        };
+        trained
+            && self.d == other.d
+            && self.code_size == other.code_size
+            && self.by_residual == other.by_residual
+            && self.map[self.centroids.clone()] == other.map[other.centroids.clone()]
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The vectors' dimension, which is also each code's length in bytes.
+    /// The vectors' dimension.
     pub fn dim(&self) -> usize {
         self.d
+    }
+
+    /// Each code's length in bytes.
+    pub fn code_size(&self) -> usize {
+        self.code_size
     }
 
     pub fn ntotal(&self) -> u64 {
@@ -487,9 +670,12 @@ impl IvfLayout {
         METRIC_INNER_PRODUCT
     }
 
-    /// Always [`QT_8BIT`]: nothing else opens.
-    pub fn qtype(&self) -> i32 {
-        QT_8BIT
+    /// How the index codes its vectors.
+    pub fn kind(&self) -> CodeKind {
+        match &self.quantizer {
+            Quantizer::Scalar { kind, .. } => *kind,
+            Quantizer::Product { m, .. } => CodeKind::Pq { m: *m },
+        }
     }
 
     /// Whether codes encode a vector minus its list's centroid.
@@ -497,14 +683,31 @@ impl IvfLayout {
         self.by_residual
     }
 
-    /// Each dimension's lower bound: a code `c` decodes to `vmin + (c + 0.5) / 255 · vdiff`.
+    /// A scalar quantizer's lower bound for each dimension, empty for a product quantizer:
+    /// an 8-bit code `c` decodes to `vmin + (c + 0.5) / 255 · vdiff`, a 4-bit one to
+    /// `vmin + (c + 0.5) / 15 · vdiff`.
     pub fn vmin(&self) -> &[f32] {
-        &self.vmin
+        match &self.quantizer {
+            Quantizer::Scalar { vmin, .. } => vmin,
+            Quantizer::Product { .. } => &[],
+        }
     }
 
-    /// Each dimension's range width.
+    /// A scalar quantizer's range width for each dimension, empty for a product quantizer.
     pub fn vdiff(&self) -> &[f32] {
-        &self.vdiff
+        match &self.quantizer {
+            Quantizer::Scalar { vdiff, .. } => vdiff,
+            Quantizer::Product { .. } => &[],
+        }
+    }
+
+    /// A product quantizer's centroids as stored — sub-quantizer by sub-quantizer, 256 of
+    /// `dim / m` little-endian `f32`s each — and empty for a scalar quantizer.
+    pub fn pq_centroid_bytes(&self) -> &[u8] {
+        match &self.quantizer {
+            Quantizer::Product { centroids, .. } => &self.map[centroids.clone()],
+            Quantizer::Scalar { .. } => &[],
+        }
     }
 
     /// The bytes of every centroid: `nlist × dim` little-endian `f32`s, list by list. Not
@@ -522,25 +725,29 @@ impl IvfLayout {
 
     /// List `list`'s centroid.
     pub fn centroid(&self, list: usize) -> Vec<f32> {
-        self.centroid_bytes(list)
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()
+        floats(self.centroid_bytes(list))
     }
 
-    /// CRC-32 of what the index was trained to and holds: its centroids, its scalar
-    /// quantizer's ranges and every list's length. A delta built on its base's quantizer
-    /// differs from the base in its lengths; another training, in all three.
+    /// CRC-32 of what the index was trained to and holds: its centroids, its quantizer's
+    /// ranges or sub-quantizer centroids and every list's length — and, for codes other than
+    /// SQ8, their kind. A delta built on its base's quantizer differs from the base in its
+    /// lengths; another training, in all of them.
     pub fn fingerprint(&self) -> u32 {
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&self.map[self.centroids.clone()]);
-        for value in self.vmin.iter().chain(self.vdiff.iter()) {
-            hasher.update(&value.to_le_bytes());
+        match &self.quantizer {
+            Quantizer::Scalar { vmin, vdiff, .. } => {
+                for value in vmin.iter().chain(vdiff.iter()) {
+                    hasher.update(&value.to_le_bytes());
+                }
+            }
+            Quantizer::Product { centroids, .. } => hasher.update(&self.map[centroids.clone()]),
         }
         for list in self.lists.iter() {
             hasher.update(&(list.len as u64).to_le_bytes());
+        }
+        if self.kind() != CodeKind::Sq8 {
+            hasher.update(self.kind().to_string().as_bytes());
         }
         hasher.finalize()
     }
@@ -550,16 +757,16 @@ impl IvfLayout {
         self.lists[list].len
     }
 
-    /// The file bytes of list `list`'s codes: `len × dim`, one code after another.
+    /// The file bytes of list `list`'s codes: `len × code_size`, one code after another.
     pub fn codes_range(&self, list: usize) -> Range<usize> {
         let List { start, len } = self.lists[list];
-        start..start + len * self.d
+        start..start + len * self.code_size
     }
 
     /// The file bytes of list `list`'s ids: `len` little-endian `i64`s.
     pub fn ids_range(&self, list: usize) -> Range<usize> {
         let List { start, len } = self.lists[list];
-        let at = start + len * self.d;
+        let at = start + len * self.code_size;
         at..at + len * 8
     }
 
@@ -578,13 +785,13 @@ impl IvfLayout {
             offset < self.list_len(list),
             "list {list} has no vector {offset}"
         );
-        let at = self.lists[list].start + offset * self.d;
-        &self.map[at..at + self.d]
+        let at = self.lists[list].start + offset * self.code_size;
+        &self.map[at..at + self.code_size]
     }
 
     /// Vector `offset` of list `list` as FAISS decodes it, into `out`, which must be
-    /// [`Self::dim`] long: `vmin + (c + 0.5) / 255 · vdiff`, plus the centroid for a residual
-    /// index.
+    /// [`Self::dim`] long: each component from its scalar range, or each sub-vector from its
+    /// sub-quantizer's centroids, plus the list's centroid for a residual index.
     ///
     /// # Panics
     ///
@@ -592,8 +799,29 @@ impl IvfLayout {
     pub fn decode(&self, list: usize, offset: usize, out: &mut [f32]) {
         assert_eq!(out.len(), self.d, "a vector of the index's width");
         let code = self.code(list, offset);
-        for (((x, c), vmin), vdiff) in out.iter_mut().zip(code).zip(&self.vmin).zip(&self.vdiff) {
-            *x = vmin + (f32::from(*c) + 0.5) / 255.0 * vdiff;
+        match &self.quantizer {
+            Quantizer::Scalar { kind, vmin, vdiff } => {
+                for (i, ((x, vmin), vdiff)) in out.iter_mut().zip(vmin).zip(vdiff).enumerate() {
+                    let (c, levels) = match kind {
+                        CodeKind::Sq4 => (nibble(code, i), 15.0),
+                        _ => (code[i], 255.0),
+                    };
+                    *x = vmin + (f32::from(c) + 0.5) / levels * vdiff;
+                }
+            }
+            Quantizer::Product { m, centroids } => {
+                let dsub = self.d / m;
+                let table = &self.map[centroids.clone()];
+                for (j, (part, &c)) in out.chunks_exact_mut(dsub).zip(code).enumerate() {
+                    let at = (j * PQ_KSUB + usize::from(c)) * dsub * 4;
+                    for (x, b) in part
+                        .iter_mut()
+                        .zip(table[at..at + dsub * 4].as_chunks::<4>().0)
+                    {
+                        *x = f32::from_le_bytes(*b);
+                    }
+                }
+            }
         }
         if self.by_residual {
             for (x, m) in out
@@ -648,6 +876,21 @@ impl IvfLayout {
     }
 }
 
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
+}
+
+/// Component `i` of a 4-bit code: the low half of byte `i / 2` for an even `i`, the high
+/// half for an odd one (FAISS's `Codec4bit`).
+fn nibble(code: &[u8], i: usize) -> u8 {
+    (code[i / 2] >> ((i & 1) * 4)) & 0xf
+}
+
 /// A list's ids, read in place: they are unaligned in the file.
 #[derive(Debug, Clone, Copy)]
 pub struct ListIds<'a>(&'a [[u8; 8]]);
@@ -670,22 +913,36 @@ impl<'a> ListIds<'a> {
     }
 }
 
-/// A query prepared against an index's scalar quantizer.
+/// What a code's score is made of, once the query is known.
+enum Table {
+    /// A weight per component of an 8-bit code.
+    Sq8(Box<[f32]>),
+    /// A 4-bit code's weights by byte: the even components' (the low halves), then the odd
+    /// ones' (the high halves), `⌈d / 2⌉` each.
+    Sq4 { even: Box<[f32]>, odd: Box<[f32]> },
+    /// For sub-quantizer `j` and sub-code `c`, at `j · 256 + c`, the query's product with
+    /// that centroid.
+    Pq(Box<[f32]>),
+}
+
+/// A query prepared against an index's quantizer.
 ///
-/// A code `c` decodes to `x_i = vmin_i + (c_i + 0.5) / 255 · vdiff_i` (FAISS's `Codec8bit`
-/// under a non-uniform `QuantizerTemplate`), plus the list's centroid `m` when the index
-/// encodes residuals, so
+/// A scalar code `c` decodes to `x_i = vmin_i + (c_i + 0.5) / L · vdiff_i` (FAISS's
+/// `Codec8bit`, `L` = 255, or `Codec4bit`, `L` = 15, under a non-uniform
+/// `QuantizerTemplate`), plus the list's centroid `m` when the index encodes residuals, so
 ///
 /// ```text
-/// q · x = (q · m + Σ q_i · (vmin_i + vdiff_i / 510))  +  Σ (q_i · vdiff_i / 255) · c_i
-///       =  bias(list)                                 +  weights · c
+/// q · x = (q · m + Σ q_i · (vmin_i + vdiff_i / 2L))  +  Σ (q_i · vdiff_i / L) · c_i
+///       =  bias(list)                                +  weights · c
 /// ```
 ///
-/// — one pass over the code's bytes per vector, against weights computed once.
+/// — one pass over the code per vector, against weights computed once. A product code is
+/// the sum, over its sub-codes, of the query's product with each one's centroid: a table of
+/// `m × 256` products computed once, and `m` lookups per vector.
 pub struct QueryScorer<'a> {
     layout: &'a IvfLayout,
     query: Box<[f32]>,
-    weights: Box<[f32]>,
+    table: Table,
     bias: f32,
 }
 
@@ -697,22 +954,52 @@ impl<'a> QueryScorer<'a> {
                 vector_dim: query.len() as u32,
             });
         }
-        let mut weights = Vec::with_capacity(layout.d);
-        let mut bias = 0f64;
-        for ((q, vmin), vdiff) in query.iter().zip(&layout.vmin).zip(&layout.vdiff) {
-            weights.push(q * vdiff / 255.0);
-            bias += f64::from(*q) * (f64::from(*vmin) + f64::from(*vdiff) / 510.0);
-        }
+        let (table, bias) = match &layout.quantizer {
+            Quantizer::Scalar { kind, vmin, vdiff } => {
+                let levels = if *kind == CodeKind::Sq4 { 15.0 } else { 255.0 };
+                let mut weights = Vec::with_capacity(layout.d);
+                let mut bias = 0f64;
+                for ((q, vmin), vdiff) in query.iter().zip(vmin).zip(vdiff) {
+                    weights.push(q * vdiff / levels);
+                    bias += f64::from(*q)
+                        * (f64::from(*vmin) + f64::from(*vdiff) / (2.0 * f64::from(levels)));
+                }
+                let weights = weights.into_boxed_slice();
+                let table = if *kind == CodeKind::Sq4 {
+                    let half = layout.d.div_ceil(2);
+                    let at = |i: usize| weights.get(i).copied().unwrap_or(0.0);
+                    Table::Sq4 {
+                        even: (0..half).map(|j| at(2 * j)).collect(),
+                        odd: (0..half).map(|j| at(2 * j + 1)).collect(),
+                    }
+                } else {
+                    Table::Sq8(weights)
+                };
+                (table, bias as f32)
+            }
+            Quantizer::Product { m, centroids } => {
+                let dsub = layout.d / m;
+                let centroids = &layout.map[centroids.clone()];
+                let products = (0..m * PQ_KSUB)
+                    .map(|at| {
+                        let sub = &query[(at / PQ_KSUB) * dsub..][..dsub];
+                        dot_f32(sub, &centroids[at * dsub * 4..(at + 1) * dsub * 4])
+                    })
+                    .collect();
+                (Table::Pq(products), 0.0)
+            }
+        };
         Ok(Self {
             layout,
             query: query.into(),
-            weights: weights.into(),
-            bias: bias as f32,
+            table,
+            bias,
         })
     }
 
     /// What every vector of list `list` scores before its code: the query's product with
-    /// the centroid, for a residual index, and with each range's lower bound and half step.
+    /// the centroid, for a residual index, and for a scalar code with each range's lower
+    /// bound and half step.
     pub fn list_bias(&self, list: usize) -> f32 {
         if self.layout.by_residual {
             self.bias + dot_f32(&self.query, self.layout.centroid_bytes(list))
@@ -737,7 +1024,7 @@ impl<'a> QueryScorer<'a> {
     ///
     /// When the list holds no vector `offset`.
     pub fn score_one(&self, list: usize, offset: usize) -> f32 {
-        self.list_bias(list) + dot_codes(&self.weights, self.layout.code(list, offset))
+        self.list_bias(list) + self.code_score(self.layout.code(list, offset))
     }
 
     /// The inner products with every vector of `runs`, in order, appended to `out`. The
@@ -768,8 +1055,17 @@ impl<'a> QueryScorer<'a> {
         }
     }
 
+    /// A code's score without its list's bias.
+    fn code_score(&self, code: &[u8]) -> f32 {
+        match &self.table {
+            Table::Sq8(weights) => dot_codes(weights, code),
+            Table::Sq4 { even, odd } => dot_nibbles(even, odd, code),
+            Table::Pq(products) => sum_products(products, code),
+        }
+    }
+
     fn score_codes(&self, bias: f32, list: usize, start: usize, count: usize, out: &mut Vec<f32>) {
-        let d = self.layout.d;
+        let size = self.layout.code_size;
         assert!(
             start
                 .checked_add(count)
@@ -777,12 +1073,17 @@ impl<'a> QueryScorer<'a> {
             "run {start}+{count} is outside list {list} of {}",
             self.layout.list_len(list)
         );
-        let codes = &self.layout.codes(list)[start * d..(start + count) * d];
-        out.extend(
-            codes
-                .chunks_exact(d)
-                .map(|code| bias + dot_codes(&self.weights, code)),
-        );
+        let codes =
+            self.layout.codes(list)[start * size..(start + count) * size].chunks_exact(size);
+        match &self.table {
+            Table::Sq8(weights) => out.extend(codes.map(|code| bias + dot_codes(weights, code))),
+            Table::Sq4 { even, odd } => {
+                out.extend(codes.map(|code| bias + dot_nibbles(even, odd, code)));
+            }
+            Table::Pq(products) => {
+                out.extend(codes.map(|code| bias + sum_products(products, code)))
+            }
+        }
     }
 }
 
@@ -813,3 +1114,43 @@ fn dot_codes(weights: &[f32], codes: &[u8]) -> f32 {
 #[cfg(test)]
 #[path = "layout_tests.rs"]
 pub(crate) mod tests;
+
+/// [`dot_codes`] of a 4-bit code, a byte's two components weighted by `even` and `odd`.
+fn dot_nibbles(even: &[f32], odd: &[f32], codes: &[u8]) -> f32 {
+    let n = even.len().min(odd.len()).min(codes.len());
+    let (e_chunks, e_rest) = even[..n].as_chunks::<16>();
+    let (o_chunks, o_rest) = odd[..n].as_chunks::<16>();
+    let (c_chunks, c_rest) = codes[..n].as_chunks::<16>();
+    let mut lanes = [0f32; 16];
+    for ((e, o), c) in e_chunks.iter().zip(o_chunks).zip(c_chunks) {
+        for lane in 0..16 {
+            lanes[lane] += e[lane] * f32::from(c[lane] & 0xf) + o[lane] * f32::from(c[lane] >> 4);
+        }
+    }
+    let mut total = 0f32;
+    for lane in lanes {
+        total += lane;
+    }
+    for ((e, o), c) in e_rest.iter().zip(o_rest).zip(c_rest) {
+        total += e * f32::from(c & 0xf) + o * f32::from(c >> 4);
+    }
+    total
+}
+
+/// The sum of `products[j · 256 + code[j]]` over a product code's sub-codes, in four
+/// independent chains.
+fn sum_products(products: &[f32], code: &[u8]) -> f32 {
+    let (chunks, rest) = code.as_chunks::<4>();
+    let mut lanes = [0f32; 4];
+    for (at, c) in chunks.iter().enumerate() {
+        for lane in 0..4 {
+            lanes[lane] += products[(at * 4 + lane) * PQ_KSUB + usize::from(c[lane])];
+        }
+    }
+    let mut total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    let done = chunks.len() * 4;
+    for (j, &c) in rest.iter().enumerate() {
+        total += products[(done + j) * PQ_KSUB + usize::from(c)];
+    }
+    total
+}

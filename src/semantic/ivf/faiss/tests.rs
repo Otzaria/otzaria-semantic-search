@@ -106,6 +106,54 @@ fn the_mapped_index_answers_as_the_one_in_memory() {
     }
 }
 
+/// Coarser codes than SQ8 — what `--codes sq4|pq64` builds — open over the mapping and
+/// answer as in memory, with the scores the file's own bytes give
+/// ([`crate::semantic::ivf::layout::IvfLayout`]), filtered or not.
+#[test]
+fn compact_codes_mapped_answer_as_in_memory_and_as_their_bytes_score() {
+    use crate::semantic::ivf::layout::{CodeKind, IvfLayout};
+    for (description, kind) in [
+        (format!("IVF{NLIST},SQ4"), CodeKind::Sq4),
+        (format!("IVF{NLIST},PQ8"), CodeKind::Pq { m: 8 }),
+    ] {
+        let built = Built::new(&description, sys::METRIC_INNER_PRODUCT, 0);
+        let dir = TempDir::new("compact_codes");
+        let path = dir.join("segment.ivf");
+        built.write(&path);
+        let ivf = FaissIvf::open(&path).unwrap();
+        let layout = IvfLayout::open(&path).unwrap();
+        assert_eq!(layout.kind(), kind);
+        let mut place = std::collections::HashMap::new();
+        for list in 0..layout.nlist() {
+            for (offset, id) in layout.ids(list).iter().enumerate() {
+                place.insert(id as u32, (list, offset));
+            }
+        }
+        assert_eq!(place.len(), N);
+        let odd = Selector::slots((0..N as u32).filter(|slot| slot % 2 == 1)).unwrap();
+        for query in vectors(10, 41).chunks(DIM) {
+            let mapped = ivf.search(query, 20, NLIST, None).unwrap();
+            assert_eq!(
+                mapped,
+                built.search(query, 20, NLIST, None),
+                "{description}"
+            );
+            let scorer = layout.scorer(query).unwrap();
+            for &(slot, score) in &mapped {
+                let (list, offset) = place[&slot];
+                let ours = scorer.score_one(list, offset);
+                assert!(
+                    (ours - score).abs() < 1e-4,
+                    "{description}: {ours} vs {score}"
+                );
+            }
+            let filtered = ivf.search(query, 20, NLIST, Some(&odd)).unwrap();
+            assert_eq!(filtered, built.search(query, 20, NLIST, Some(&odd)));
+            assert!(filtered.iter().all(|&(slot, _)| slot % 2 == 1));
+        }
+    }
+}
+
 /// A library under a Hebrew folder name: FAISS opens files through narrow-character
 /// APIs, which on Windows read the path in the ANSI code page, not UTF-8.
 #[test]

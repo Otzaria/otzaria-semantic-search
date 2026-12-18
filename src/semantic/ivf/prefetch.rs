@@ -91,12 +91,12 @@ pub fn lists(
 
 /// The codes of `runs`, and their ids when `ids`.
 pub fn runs(layout: &IvfLayout, runs: &[Run], ids: bool) -> Vec<Range<usize>> {
-    let d = layout.dim();
+    let size = layout.code_size();
     let mut out = Vec::with_capacity(runs.len() * if ids { 2 } else { 1 });
     for run in runs {
         let (list, offset, count) = (run.list as usize, run.offset as usize, run.count as usize);
-        let codes = layout.codes_range(list).start + offset * d;
-        out.push(codes..codes + count * d);
+        let codes = layout.codes_range(list).start + offset * size;
+        out.push(codes..codes + count * size);
         if ids {
             let at = layout.ids_range(list).start + offset * 8;
             out.push(at..at + count * 8);

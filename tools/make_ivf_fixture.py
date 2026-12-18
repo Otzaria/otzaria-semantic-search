@@ -12,9 +12,13 @@ residual) whose ids are `0..n` in the order added:
   list sizes as `full`.
 * `sparse.faiss` — the same quantizer trained on the same data, with only 5 vectors
   added: at most 5 of 16 lists are non-empty, so the sizes are written as `sprs`.
+* `sq4.faiss` — as `dense.faiss` with 4-bit codes (`QT_4bit`).
+* `pq.faiss` — an `IndexIVFPQ` (6 sub-quantizers of 8 bits, inner product, residual) over
+  the same data.
 * `expected.json` — for each index: its list sizes and ids as `invlists` reports them,
-  the centroids, the quantizer's trained ranges, and for each query FAISS's top 20 over
-  every list (`nprobe = nlist`), labels and inner products.
+  the centroids, the scalar quantizer's trained ranges or the product quantizer's shape,
+  and for each query FAISS's top 20 over every list (`nprobe = nlist`), labels
+  and inner products.
 
 Vectors come from a seeded generator, so the output is stable for the versions below:
 
@@ -35,6 +39,7 @@ NLIST = 16
 N = 640
 QUERIES = 6
 TOP = 20
+PQ_M = 6
 
 
 def unit(rows):
@@ -58,7 +63,11 @@ def describe(index, queries):
         "sizes": sizes,
         "ids": ids,
         "centroids": index.quantizer.reconstruct_n(0, index.nlist).ravel().tolist(),
-        "trained": faiss.vector_to_array(index.sq.trained).tolist(),
+        **(
+            {"pq": {"M": index.pq.M, "nbits": index.pq.nbits}}
+            if isinstance(index, faiss.IndexIVFPQ)
+            else {"trained": faiss.vector_to_array(index.sq.trained).tolist()}
+        ),
         "labels": labels.tolist(),
         "distances": distances.tolist(),
     }
@@ -80,8 +89,17 @@ def main():
     dense.add(data)
     sparse.add(data[:5])
 
+    sq4 = faiss.IndexIVFScalarQuantizer(
+        faiss.IndexFlatIP(D), D, NLIST, faiss.ScalarQuantizer.QT_4bit, faiss.METRIC_INNER_PRODUCT
+    )
+    sq4.train(data)
+    sq4.add(data)
+    pq = faiss.IndexIVFPQ(faiss.IndexFlatIP(D), D, NLIST, PQ_M, 8, faiss.METRIC_INNER_PRODUCT)
+    pq.train(data)
+    pq.add(data)
+
     expected = {"queries": queries.ravel().tolist()}
-    for name, index in (("dense", dense), ("sparse", sparse)):
+    for name, index in (("dense", dense), ("sparse", sparse), ("sq4", sq4), ("pq", pq)):
         faiss.write_index(index, os.path.join(out, f"{name}.faiss"))
         expected[name] = describe(index, queries)
     with open(os.path.join(out, "expected.json"), "w") as f:
