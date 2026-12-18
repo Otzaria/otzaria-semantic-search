@@ -124,6 +124,11 @@ mod sys {
 /// The message of the last FAISS call that failed on this thread (the C API keeps it
 /// thread-local).
 fn last_error() -> String {
+    // The C API returns `what()` of the exception `std::rethrow_exception` throws; MSVC
+    // throws a copy, freed before the pointer comes back, so it is never read there.
+    if cfg!(target_env = "msvc") {
+        return "FAISS failed (MSVC builds cannot read its message)".to_string();
+    }
     // SAFETY: null, or a NUL-terminated string owned by the C API that stays valid until
     // the next failing call on this thread; it is copied at once.
     let message = unsafe { sys::faiss_get_last_error() };
@@ -149,13 +154,119 @@ fn path_cstring(path: &Path) -> Result<CString, String> {
         use std::os::unix::ffi::OsStrExt;
         path.as_os_str().as_bytes().to_vec()
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let bytes = windows::narrow(path)?;
+    #[cfg(not(any(unix, windows)))]
     let bytes = path
         .to_str()
         .ok_or_else(|| "the path is not valid UTF-8".to_string())?
         .as_bytes()
         .to_vec();
     CString::new(bytes).map_err(|_| "the path contains a NUL byte".to_string())
+}
+
+/// FAISS opens files with `fopen` and `CreateFileA`, which read a path in the ANSI code
+/// page. A library under a Hebrew user name is reachable that way when the code page
+/// has the letters (1255, or UTF-8 by manifest), else through its 8.3 short name.
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    const CP_ACP: u32 = 0;
+    const CP_UTF8: u32 = 65001;
+    const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetACP() -> u32;
+        fn WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            wide: *const u16,
+            wide_len: i32,
+            narrow: *mut u8,
+            narrow_len: i32,
+            default_char: *const u8,
+            used_default: *mut i32,
+        ) -> i32;
+        fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+    }
+
+    pub(super) fn narrow(path: &Path) -> Result<Vec<u8>, String> {
+        if let Some(text) = path.to_str() {
+            if text.is_ascii() || unsafe { GetACP() } == CP_UTF8 {
+                return Ok(text.as_bytes().to_vec());
+            }
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if let Some(bytes) = in_ansi(&wide) {
+            return Ok(bytes);
+        }
+        let short = short_name(&wide).ok_or_else(|| {
+            "the path has characters outside the ANSI code page and no 8.3 short name".to_string()
+        })?;
+        in_ansi(&short).ok_or_else(|| "the path's 8.3 short name is not ANSI".to_string())
+    }
+
+    /// `wide` in the ANSI code page, if every character has an exact equivalent there.
+    fn in_ansi(wide: &[u16]) -> Option<Vec<u8>> {
+        let len = i32::try_from(wide.len()).ok()?;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut lossy = 0;
+        // SAFETY: `wide` holds `len` units; a null output asks for the size.
+        let size = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                WC_NO_BEST_FIT_CHARS,
+                wide.as_ptr(),
+                len,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                &mut lossy,
+            )
+        };
+        if size <= 0 || lossy != 0 {
+            return None;
+        }
+        let mut out = vec![0u8; size as usize];
+        // SAFETY: `out` holds the `size` bytes asked for above.
+        let written = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                WC_NO_BEST_FIT_CHARS,
+                wide.as_ptr(),
+                len,
+                out.as_mut_ptr(),
+                size,
+                ptr::null(),
+                &mut lossy,
+            )
+        };
+        (written == size && lossy == 0).then_some(out)
+    }
+
+    /// The 8.3 short form of an existing path, where the volume keeps one.
+    fn short_name(wide: &[u16]) -> Option<Vec<u16>> {
+        let long: Vec<u16> = wide.iter().copied().chain([0]).collect();
+        // SAFETY: `long` is NUL-terminated; a zero length asks for the size.
+        let size = unsafe { GetShortPathNameW(long.as_ptr(), ptr::null_mut(), 0) };
+        if size == 0 {
+            return None;
+        }
+        let mut short = vec![0u16; size as usize];
+        // SAFETY: `short` holds `size` units, the terminator included.
+        let len = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), size) };
+        if len == 0 || len >= size {
+            return None;
+        }
+        short.truncate(len as usize);
+        Some(short)
+    }
 }
 
 /// A segment's IVF index: inner product, ids = the segment's slots, codes left in the

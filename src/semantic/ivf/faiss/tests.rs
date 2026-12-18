@@ -106,6 +106,26 @@ fn the_mapped_index_answers_as_the_one_in_memory() {
     }
 }
 
+/// A library under a Hebrew folder name: FAISS opens files through narrow-character
+/// APIs, which on Windows read the path in the ANSI code page, not UTF-8.
+#[test]
+fn an_index_under_a_hebrew_path_opens() {
+    let built = Built::ivf();
+    let dir = TempDir::new("hebrew_path");
+    let written = dir.join("segment.ivf");
+    built.write(&written);
+    let hebrew = dir.join("\u{05e1}\u{05e4}\u{05e8}\u{05d9}\u{05dd}");
+    std::fs::create_dir(&hebrew).unwrap();
+    let path = hebrew.join("segment.ivf");
+    std::fs::rename(&written, &path).unwrap();
+    let ivf = FaissIvf::open(&path).unwrap();
+    let query = &vectors(1, 5)[..];
+    assert_eq!(
+        ivf.search(query, 10, 4, None).unwrap(),
+        built.search(query, 10, 4, None)
+    );
+}
+
 #[test]
 fn every_list_probed_finds_the_best_codes() {
     let built = Built::ivf();
