@@ -792,12 +792,9 @@ impl Segment {
         let row_len = occurrence_len(self.header.format_version);
         let row = move |index: usize| &bytes[index * row_len..(index + 1) * row_len];
         let count = bytes.len() / row_len;
-        let wanted = key.0;
-        let start = partition(count, |index| row(index)[..key_len] < wanted[..key_len]);
-        let end = partition(count, |index| row(index)[..key_len] <= wanted[..key_len]);
-        (end > start).then(move || {
-            (start..end)
-                .map(move |index| super::occurrence::Occurrence::decode_with(row(index), key_len))
+        let rows = equal_range(count, |index| &row(index)[..key_len], &key.0[..key_len]);
+        (!rows.is_empty()).then(move || {
+            rows.map(move |index| super::occurrence::Occurrence::decode_with(row(index), key_len))
         })
     }
 
@@ -899,6 +896,88 @@ fn partition(count: usize, before: impl Fn(usize) -> bool) -> usize {
         }
     }
     low
+}
+
+/// The rows of `0..count`, sorted by `key`, whose key is `wanted`.
+///
+/// Keys are digests, spread evenly over their first eight bytes, so interpolating on those
+/// lands within a few rows of the first one in two or three probes: about two pages and four
+/// cache lines of a twelve-million-row table, where bisection reads fourteen pages. The
+/// equal rows — usually one or two — are then walked, galloping past a long run. Unevenly
+/// spread keys cost at most [`INTERPOLATION_STEPS`] probes and a gallop more than bisection.
+pub(crate) fn equal_range<'a>(
+    count: usize,
+    key: impl Fn(usize) -> &'a [u8],
+    wanted: &[u8],
+) -> Range<usize> {
+    let start = lower_bound(count, &key, wanted);
+    let (mut known, mut step) = (start, 1usize);
+    while known < count && key(known) == wanted {
+        let next = known.saturating_add(step).min(count);
+        if next == count || key(next) != wanted {
+            let end = known + 1 + partition(next - known - 1, |at| key(known + 1 + at) == wanted);
+            return start..end;
+        }
+        known = next;
+        step *= 2;
+    }
+    start..start
+}
+
+const INTERPOLATION_STEPS: usize = 4;
+
+/// The first row of `0..count` whose key is not below `wanted`.
+fn lower_bound<'a>(count: usize, key: &impl Fn(usize) -> &'a [u8], wanted: &[u8]) -> usize {
+    let prefix = |key: &[u8]| {
+        let mut bytes = [0u8; 8];
+        let len = key.len().min(8);
+        bytes[..len].copy_from_slice(&key[..len]);
+        u64::from_be_bytes(bytes)
+    };
+    let target = prefix(wanted);
+    // The row is in `low..=high`; the prefixes beside that span are `low_prefix..=high_prefix`.
+    let (mut low, mut high) = (0usize, count);
+    let (mut low_prefix, mut high_prefix) = (0u64, u64::MAX);
+    let mut last_probe = None;
+    for _ in 0..INTERPOLATION_STEPS {
+        let span = high - low;
+        if span <= 16 {
+            break;
+        }
+        let offset = u128::from(target - low_prefix) * span as u128
+            / (u128::from(high_prefix - low_prefix) + 1);
+        let probe = low + (offset as usize).min(span - 1);
+        let probed = key(probe);
+        if probed < wanted {
+            (low, low_prefix) = (probe + 1, prefix(probed));
+        } else {
+            (high, high_prefix) = (probe, prefix(probed));
+        }
+        if last_probe
+            .replace(probe)
+            .is_some_and(|last: usize| last.abs_diff(probe) <= 16)
+        {
+            break;
+        }
+    }
+    // Probes close in from one side; gallop from the last one to close the other.
+    if let Some(probe) = last_probe.filter(|_| high - low > 16) {
+        let mut step = 1;
+        if low == probe + 1 {
+            while low + step < high && key(low + step - 1) < wanted {
+                low += step;
+                step *= 2;
+            }
+            high = high.min(low + step);
+        } else {
+            while high > low + step && key(high - step) >= wanted {
+                high -= step;
+                step *= 2;
+            }
+            low = low.max(high.saturating_sub(step));
+        }
+    }
+    low + partition(high - low, |at| key(low + at) < wanted)
 }
 
 fn range(entry: &DirectoryEntry) -> Range<usize> {
