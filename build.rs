@@ -30,8 +30,14 @@ fn main() {
             );
         }
     }
-    println!("cargo:rerun-if-changed={}", lib.join("libfaiss.a").display());
-    println!("cargo:rerun-if-changed={}", lib.join("libfaiss_c.a").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib.join("libfaiss.a").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib.join("libfaiss_c.a").display()
+    );
     println!("cargo:rustc-link-search=native={}", lib.display());
     // The C API first: it is what references the core library.
     println!("cargo:rustc-link-lib=static=faiss_c");
