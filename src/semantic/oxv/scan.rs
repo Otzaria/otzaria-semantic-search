@@ -369,7 +369,9 @@ const IVF_OVERSAMPLE: usize = 4;
 /// scanned, and both kinds of candidate meet in one top `k` after the same penalties.
 /// The IVF scores its 8-bit codes, not the segment's: its scores are cosines, so only a
 /// codec whose ranks are cosines too ([`QueryScorer::Rotated`], [`QueryScorer::Float`])
-/// can merge them; any other is scanned in full.
+/// can merge them; any other is scanned in full. With `rerank`, every candidate the IVF
+/// returns is scored again from the segment's own vector, as the scan scores it: the IVF
+/// then only picks the candidates, and a hit's score is the scan's.
 #[cfg(feature = "faiss-ivf")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_ivf(
@@ -381,6 +383,7 @@ pub(crate) fn scan_ivf(
     also: &[SlotRef],
     penalties: ScanPenalties,
     cancel: &CancellationToken,
+    rerank: bool,
 ) -> Result<Vec<VectorHit>, VectorStoreError> {
     cancel.scan_checkpoint(0)?;
     check_penalties(request, penalties)?;
@@ -396,6 +399,7 @@ pub(crate) fn scan_ivf(
         also,
         penalties,
         cancel,
+        rerank,
     };
     match QueryScorer::new(prepared) {
         QueryScorer::Rotated(scorer) => ivf.run(&scorer),
@@ -413,6 +417,7 @@ struct IvfScan<'a, 's> {
     also: &'a [SlotRef],
     penalties: ScanPenalties,
     cancel: &'a CancellationToken,
+    rerank: bool,
 }
 
 #[cfg(feature = "faiss-ivf")]
@@ -428,6 +433,13 @@ impl IvfScan<'_, '_> {
         work.pieces.retain(|piece| {
             self.ivfs[piece.seg as usize].is_none() || piece.end - piece.start == 1
         });
+        // Such a slot may be in the runs of an admitted book too: it takes one place.
+        let scanned: HashSet<(u16, u32)> = work
+            .pieces
+            .iter()
+            .filter(|piece| self.ivfs[piece.seg as usize].is_some())
+            .map(|piece| (piece.seg, piece.start))
+            .collect();
         work.total = work
             .pieces
             .iter()
@@ -484,10 +496,16 @@ impl IvfScan<'_, '_> {
             };
             let seg = seg as u16;
             for (slot, score) in found {
-                if view.is_deleted(slot) {
+                if view.is_deleted(slot) || (!scanned.is_empty() && scanned.contains(&(seg, slot)))
+                {
                     continue;
                 }
-                let mut rank = ordered(score);
+                let mut rank = if self.rerank {
+                    let scale = view.segment.vector_scale(slot).unwrap_or(1.0);
+                    scorer.rank(view.segment.vector(slot), scale)
+                } else {
+                    ordered(score)
+                };
                 if top.heap.len() == top.k && top.heap.peek().is_some_and(|worst| rank < worst.rank)
                 {
                     continue;
@@ -497,7 +515,7 @@ impl IvfScan<'_, '_> {
                 };
                 let applied_penalty = penalty_for(window, penalties);
                 if applied_penalty != 0.0 {
-                    rank = ordered(unordered(rank) - applied_penalty);
+                    rank = scorer.penalize(rank, applied_penalty);
                 }
                 top.offer(rank, seg, slot, window, || view.segment.key(slot));
             }

@@ -35,7 +35,11 @@ shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
   `R` is written to `<id>.ivf.rot`: header `OXVROT01`, `u32 d`, `u32 nlist`, `u64` CRC-32 of
   the index's centroid bytes, then `d×d` little-endian f32, row-major. Clients rotate the
   query (`R·q`) and refuse a file whose CRC is not their index's centroids. A delta copies
-  its base's rotation; `--rotate` with `--base-index` is refused.
+  its base's rotation; `--rotate` with `--base-index` is refused. The crate
+  (`SegmentIvf::open_beside`) loads `<id>.ivf.rot` when it is there and refuses the index,
+  so the segment is scanned exactly, when the file's size, magic, `d` or `nlist` is wrong,
+  its CRC is not the CRC-32 of the centroid bytes as they lie in the index file, or `R` is
+  not orthogonal. Rotated or not, scores are the same inner products.
 - **SQ8 ranges** (`--range`, default `minmax`): FAISS's `rangestat`, e.g. `quantiles:0.001`
   clips the 0.1% tails of every dimension.
 

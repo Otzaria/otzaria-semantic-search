@@ -7,7 +7,8 @@
 //!   search filtered to a few books scans exactly those codes.
 //! * [`prefetch`] asks the OS for the pages a search is about to read.
 //! * `faiss` (feature `faiss-ivf`) is the linked library: open, search, filter; and
-//!   `SegmentIvf` puts the four together for one segment.
+//!   `SegmentIvf` puts the four together for one segment, with the rotation of an index
+//!   built over rotated vectors (`<id>.ivf.rot`) applied to every query.
 
 pub mod layout;
 pub mod prefetch;
@@ -19,4 +20,4 @@ pub mod faiss;
 #[cfg(feature = "faiss-ivf")]
 mod segment;
 #[cfg(feature = "faiss-ivf")]
-pub use segment::{sidecar_paths, SegmentIvf, EXACT_FILTER_MAX, NPROBE};
+pub use segment::{rotation_path, sidecar_paths, SegmentIvf, EXACT_FILTER_MAX, NPROBE};

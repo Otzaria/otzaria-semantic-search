@@ -1,14 +1,14 @@
 use super::*;
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
-use crate::semantic::ivf::faiss::write_test_index;
+use crate::semantic::ivf::faiss::{write_test_index, write_test_index_trained_on};
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::kernel::PreparedQuery;
 use crate::semantic::oxv::scan::{
     scan_ivf, scan_with_penalties, ScanPenalties, ScanRequest, ScanSegment, ScanSet,
 };
-use crate::semantic::oxv::testing::{random_books, spec, write_segment, Random, TempDir};
+use crate::semantic::oxv::testing::{random_books, spec, write_segment, Random, TempDir, TestBook};
 use crate::semantic::resolve::{BookSet, VectorHit};
 use std::collections::BTreeMap;
 
@@ -21,6 +21,15 @@ const PENALTY: f32 = 0.05;
 /// 24,000 slots in 24 books, some with extras and long-line windows, and the index and
 /// runs table beside them. Every list is probed: `NLIST` is below [`NPROBE`].
 fn fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
+    fixture_in(dir, None)
+}
+
+/// [`fixture`] with its index holding `R·x` for every vector `x`, and `R` beside it.
+fn rotated_fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
+    fixture_in(dir, Some(&rotation(DIM, 3)))
+}
+
+fn fixture_in(dir: &TempDir, rotation: Option<&[f32]>) -> (Segment, SegmentIvf) {
     let mut random = Random(11);
     let mut books = random_books(&mut random, BOOKS, PER_BOOK, DIM, 0);
     books[1].extras = vec![(5, 7), (2_500, 3), (23_999, 9)];
@@ -35,7 +44,24 @@ fn fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
         &[],
     );
     let segment = Segment::open(&path).unwrap();
-    let vectors: Vec<f32> = (0..segment.slot_count())
+    let vectors = vectors_of(&segment);
+    let (index, runs) = sidecar_paths(&path);
+    match rotation {
+        None => write_test_index(&index, DIM, NLIST, &vectors),
+        Some(matrix) => {
+            write_test_index(&index, DIM, NLIST, &rotate_all(matrix, &vectors));
+            write_rotation(&path, matrix);
+        }
+    }
+    let layout = IvfLayout::open(&index).unwrap();
+    build_runs(&layout, &segment).unwrap().write(&runs).unwrap();
+    let ivf = SegmentIvf::open_beside(&segment).unwrap().unwrap();
+    (segment, ivf)
+}
+
+/// Every vector of an `f32` segment, slot by slot.
+fn vectors_of(segment: &Segment) -> Vec<f32> {
+    (0..segment.slot_count())
         .flat_map(|slot| {
             segment
                 .vector(slot)
@@ -45,13 +71,67 @@ fn fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
                 .map(|b| f32::from_le_bytes(*b))
                 .collect::<Vec<_>>()
         })
-        .collect();
-    let (index, runs) = sidecar_paths(&path);
-    write_test_index(&index, DIM, NLIST, &vectors);
-    let layout = IvfLayout::open(&index).unwrap();
-    build_runs(&layout, &segment).unwrap().write(&runs).unwrap();
-    let ivf = SegmentIvf::open_beside(&segment).unwrap().unwrap();
-    (segment, ivf)
+        .collect()
+}
+
+/// A random orthogonal `d × d` matrix, row-major: Gram–Schmidt over random rows.
+fn rotation(d: usize, seed: u64) -> Vec<f32> {
+    let mut random = Random(seed);
+    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(d);
+    while rows.len() < d {
+        let mut row: Vec<f64> = (0..d).map(|_| f64::from(random.signed())).collect();
+        for done in &rows {
+            let along: f64 = row.iter().zip(done).map(|(a, b)| a * b).sum();
+            row.iter_mut().zip(done).for_each(|(a, b)| *a -= along * b);
+        }
+        let norm = row.iter().map(|a| a * a).sum::<f64>().sqrt();
+        if norm > 1e-3 {
+            rows.push(row.into_iter().map(|a| a / norm).collect());
+        }
+    }
+    rows.into_iter().flatten().map(|a| a as f32).collect()
+}
+
+/// `R·x` for each `x` of `vectors`.
+fn rotate_all(matrix: &[f32], vectors: &[f32]) -> Vec<f32> {
+    let d = (matrix.len() as f64).sqrt() as usize;
+    vectors
+        .chunks_exact(d)
+        .flat_map(|x| {
+            matrix
+                .chunks_exact(d)
+                .map(move |row| row.iter().zip(x).map(|(a, b)| a * b).sum::<f32>())
+        })
+        .collect()
+}
+
+/// The `.ivf.rot` the build tool writes beside `segment` for `matrix`, naming the CRC-32
+/// of the centroids of the index already there.
+fn write_rotation(segment: &Path, matrix: &[f32]) {
+    let layout = IvfLayout::open(&sidecar_paths(segment).0).unwrap();
+    let mut hasher = crc32fast::Hasher::new();
+    for list in 0..layout.nlist() {
+        hasher.update(layout.centroid_bytes(list));
+    }
+    std::fs::write(
+        rotation_path(segment),
+        rotation_bytes(
+            layout.dim() as u32,
+            layout.nlist() as u32,
+            u64::from(hasher.finalize()),
+            matrix,
+        ),
+    )
+    .unwrap();
+}
+
+fn rotation_bytes(d: u32, nlist: u32, crc: u64, matrix: &[f32]) -> Vec<u8> {
+    let mut bytes = b"OXVROT01".to_vec();
+    bytes.extend(d.to_le_bytes());
+    bytes.extend(nlist.to_le_bytes());
+    bytes.extend(crc.to_le_bytes());
+    bytes.extend(matrix.iter().flat_map(|x| x.to_le_bytes()));
+    bytes
 }
 
 /// The exact scan's hits and the IVF's, for one query.
@@ -68,11 +148,23 @@ fn both(
         deleted,
         links: &[],
     }];
+    compare(&views, &[Some(ivf)], query, books, top_k, false)
+}
+
+/// The exact scan's hits over `views` and those through `ivfs`, reranked or not.
+fn compare(
+    views: &[ScanSegment<'_>],
+    ivfs: &[Option<&SegmentIvf>],
+    query: &[f32],
+    books: Option<&BookSet>,
+    top_k: usize,
+    rerank: bool,
+) -> (Vec<VectorHit>, Vec<VectorHit>) {
     let set = ScanSet {
-        segments: &views,
+        segments: views,
         reverse_links: &[],
     };
-    let prepared = PreparedQuery::new(query, segment.codec()).unwrap();
+    let prepared = PreparedQuery::new(query, views[0].segment.codec()).unwrap();
     let request = ScanRequest {
         top_k,
         books,
@@ -87,13 +179,14 @@ fn both(
     let exact = scan_with_penalties(&set, &prepared, &request, &[], penalties, &cancel).unwrap();
     let via_ivf = scan_ivf(
         &set,
-        &[Some(ivf)],
+        ivfs,
         query,
         &prepared,
         &request,
         &[],
         penalties,
         &cancel,
+        rerank,
     )
     .unwrap();
     (exact, via_ivf)
@@ -215,4 +308,244 @@ fn a_segment_with_no_index_has_none_and_a_broken_one_is_refused() {
     assert!(SegmentIvf::open_beside(&segment).is_err());
     std::fs::remove_file(&index).unwrap();
     assert!(SegmentIvf::open_beside(&segment).unwrap().is_none());
+}
+
+/// How many of the exact top `k` the IVF returns over `queries` random queries, of all.
+fn shared_best(
+    views: &[ScanSegment<'_>],
+    ivfs: &[Option<&SegmentIvf>],
+    rerank: bool,
+    queries: usize,
+    k: usize,
+) -> (usize, usize) {
+    let mut random = Random(8);
+    let (mut shared, mut total) = (0, 0);
+    for _ in 0..queries {
+        let query = random.unit(DIM);
+        let (exact, via_ivf) = compare(views, ivfs, &query, None, k, rerank);
+        assert_eq!(via_ivf.len(), k);
+        if rerank {
+            let scores: BTreeMap<_, _> = exact.iter().map(|hit| (hit.key.0, hit.score)).collect();
+            for hit in via_ivf.iter().filter(|hit| scores.contains_key(&hit.key.0)) {
+                assert_eq!(hit.score, scores[&hit.key.0]);
+            }
+        }
+        shared += via_ivf
+            .iter()
+            .filter(|hit| exact.iter().any(|wanted| wanted.key == hit.key))
+            .count();
+        total += k;
+    }
+    (shared, total)
+}
+
+fn view<'a>(segment: &'a Segment) -> ScanSegment<'a> {
+    ScanSegment {
+        segment,
+        deleted: &[],
+        links: &[],
+    }
+}
+
+#[test]
+fn reranked_the_ivf_returns_the_scans_hits_and_scores() {
+    let dir = TempDir::new("ivf_segment_rerank");
+    let (segment, ivf) = fixture(&dir);
+    let views = [view(&segment)];
+    let few = books([1, 2, 3]);
+    let broad = books(0..21);
+    for (seed, filter) in [(5, None), (6, Some(&few)), (7, Some(&broad))] {
+        let query = Random(seed).unit(DIM);
+        let (exact, via_ivf) = compare(&views, &[Some(&ivf)], &query, filter, 30_000, true);
+        assert_eq!(exact, via_ivf);
+    }
+}
+
+#[test]
+fn reranked_best_hits_carry_the_scans_scores_and_agree_at_least_as_well() {
+    let dir = TempDir::new("ivf_segment_rerank_top");
+    let (segment, ivf) = fixture(&dir);
+    let views = [view(&segment)];
+    let (plain, total) = shared_best(&views, &[Some(&ivf)], false, 20, 10);
+    let (reranked, _) = shared_best(&views, &[Some(&ivf)], true, 20, 10);
+    assert!(reranked >= plain, "{reranked} vs {plain} of {total}");
+    assert!(reranked * 10 >= total * 9, "{reranked} of {total}");
+}
+
+#[test]
+fn a_rotated_index_answers_as_the_scan_as_the_plain_one_does() {
+    let dir = TempDir::new("ivf_segment_rotated");
+    let (segment, ivf) = rotated_fixture(&dir);
+    assert!(ivf.rotated());
+    let few = books([1, 2, 3]);
+    let broad = books(0..21);
+    for (seed, filter) in [(5, None), (6, Some(&few)), (7, Some(&broad))] {
+        let query = Random(seed).unit(DIM);
+        let (exact, via_ivf) = both(&segment, &ivf, &[], &query, filter, 30_000);
+        assert_alike(&exact, &via_ivf);
+    }
+    let views = [view(&segment)];
+    let (shared, total) = shared_best(&views, &[Some(&ivf)], false, 20, 10);
+    assert!(shared * 10 >= total * 9, "{shared} of {total}");
+}
+
+#[test]
+fn a_rotation_preserves_the_plain_index_scores() {
+    let plain_dir = TempDir::new("ivf_segment_rot_plain");
+    let rotated_dir = TempDir::new("ivf_segment_rot_rotated");
+    let (_, plain) = fixture(&plain_dir);
+    let (_, rotated) = rotated_fixture(&rotated_dir);
+    assert!(!plain.rotated());
+    let query = Random(12).unit(DIM);
+    let a: BTreeMap<u32, f32> = plain.search(&query, 50).unwrap().into_iter().collect();
+    let b: BTreeMap<u32, f32> = rotated.search(&query, 50).unwrap().into_iter().collect();
+    let shared: Vec<u32> = a
+        .keys()
+        .filter(|slot| b.contains_key(slot))
+        .copied()
+        .collect();
+    assert!(shared.len() >= 40, "{} shared", shared.len());
+    for slot in shared {
+        assert!(
+            (a[&slot] - b[&slot]).abs() < 0.02,
+            "{} vs {}",
+            a[&slot],
+            b[&slot]
+        );
+    }
+}
+
+#[test]
+fn a_stale_or_damaged_rotation_is_refused() {
+    let dir = TempDir::new("ivf_segment_rot_refused");
+    let (segment, _) = rotated_fixture(&dir);
+    let path = rotation_path(segment.path());
+    let good = std::fs::read(&path).unwrap();
+    let crc = u64::from_le_bytes(good[16..24].try_into().unwrap());
+    let matrix: Vec<f32> = good[24..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let d = DIM as u32;
+    let nlist = NLIST as u32;
+    let doubled: Vec<f32> = matrix.iter().map(|x| x * 2.0).collect();
+    let mut magic = good.clone();
+    magic[0] ^= 1;
+    let mut nan = matrix.clone();
+    nan[5] = f32::NAN;
+    for bad in [
+        rotation_bytes(d, nlist, crc ^ 1, &matrix),
+        rotation_bytes(d, nlist + 1, crc, &matrix),
+        rotation_bytes(d + 1, nlist, crc, &matrix),
+        rotation_bytes(d, nlist, crc, &doubled),
+        rotation_bytes(d, nlist, crc, &nan),
+        good[..good.len() - 4].to_vec(),
+        magic,
+    ] {
+        std::fs::write(&path, &bad).unwrap();
+        assert!(SegmentIvf::open_beside(&segment).is_err());
+    }
+    std::fs::write(&path, &good).unwrap();
+    assert!(SegmentIvf::open_beside(&segment)
+        .unwrap()
+        .unwrap()
+        .rotated());
+
+    // Beside an index of other centroids, the same file is stale.
+    let other = TempDir::new("ivf_segment_rot_stale");
+    let (plain, _) = fixture(&other);
+    std::fs::write(rotation_path(plain.path()), &good).unwrap();
+    assert!(SegmentIvf::open_beside(&plain).is_err());
+    std::fs::remove_file(rotation_path(plain.path())).unwrap();
+    assert!(!SegmentIvf::open_beside(&plain).unwrap().unwrap().rotated());
+}
+
+#[test]
+fn a_delta_shares_its_base_rotation() {
+    let dir = TempDir::new("ivf_segment_rot_delta");
+    let matrix = rotation(DIM, 3);
+    let (base, base_ivf) = rotated_fixture(&dir);
+    let base_rotated = rotate_all(&matrix, &vectors_of(&base));
+
+    let mut random = Random(21);
+    let mut book = TestBook::named("id:99999");
+    book.primary = (0..2_000)
+        .map(|i| {
+            (
+                crate::semantic::oxv::testing::key(1_000_000 + i),
+                i as u32,
+                random.unit(DIM),
+            )
+        })
+        .collect();
+    let path = dir.join("delta.oxv");
+    write_segment(
+        &path,
+        spec(PackageKind::Delta, 1, 2),
+        Codec::f32(DIM).unwrap(),
+        &[book],
+        &[],
+    );
+    let delta = Segment::open(&path).unwrap();
+    let (index, runs) = sidecar_paths(&path);
+    // Built from the base's quantizer: the base's centroids, so the base's very file.
+    write_test_index_trained_on(
+        &index,
+        DIM,
+        NLIST,
+        &base_rotated,
+        &rotate_all(&matrix, &vectors_of(&delta)),
+    );
+    std::fs::copy(rotation_path(base.path()), rotation_path(&path)).unwrap();
+    let layout = IvfLayout::open(&index).unwrap();
+    build_runs(&layout, &delta).unwrap().write(&runs).unwrap();
+    let delta_ivf = SegmentIvf::open_beside(&delta).unwrap().unwrap();
+    assert!(delta_ivf.rotated());
+
+    let views = [view(&base), view(&delta)];
+    let ivfs = [Some(&base_ivf), Some(&delta_ivf)];
+    let filter: BookSet = ["id:00002", "id:99999"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for (seed, filter) in [(5, None), (6, Some(&filter))] {
+        let query = Random(seed).unit(DIM);
+        let (exact, via_ivf) = compare(&views, &ivfs, &query, filter, 30_000, false);
+        assert!(via_ivf.iter().any(|hit| hit.seg == 1));
+        assert_alike(&exact, &via_ivf);
+        let (exact, reranked) = compare(&views, &ivfs, &query, filter, 30_000, true);
+        assert_eq!(exact, reranked);
+    }
+    let (shared, total) = shared_best(&views, &ivfs, false, 20, 10);
+    assert!(shared * 10 >= total * 9, "{shared} of {total}");
+}
+
+#[test]
+fn a_slot_two_ways_admitted_fills_one_place() {
+    let dir = TempDir::new("ivf_segment_twice");
+    let (segment, ivf) = fixture(&dir);
+    let views = [view(&segment)];
+    // Book 1's extras, and slot 17: book 0's, and an extra of book 3.
+    for filter in [books([1]), books([0, 3]), books([0, 1, 3])] {
+        let query = Random(13).unit(DIM);
+        let (all, _) = compare(&views, &[Some(&ivf)], &query, Some(&filter), 30_000, false);
+        for rerank in [false, true] {
+            let (exact, via_ivf) = compare(
+                &views,
+                &[Some(&ivf)],
+                &query,
+                Some(&filter),
+                all.len(),
+                rerank,
+            );
+            assert_eq!(via_ivf.len(), exact.len());
+            if rerank {
+                assert_eq!(exact, via_ivf);
+            } else {
+                assert_alike(&exact, &via_ivf);
+            }
+        }
+    }
 }

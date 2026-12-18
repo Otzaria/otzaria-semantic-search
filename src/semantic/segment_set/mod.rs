@@ -166,6 +166,9 @@ pub struct SegmentSet {
     /// Off, every search scans: what a comparison with the exact scan needs.
     #[cfg(feature = "faiss-ivf")]
     use_ivf: bool,
+    /// On, the IVF only picks candidates, and the scan's scorer scores them.
+    #[cfg(feature = "faiss-ivf")]
+    ivf_rerank: bool,
 }
 
 impl std::fmt::Debug for SegmentSet {
@@ -369,6 +372,8 @@ impl SegmentSet {
             ivf,
             #[cfg(feature = "faiss-ivf")]
             use_ivf: true,
+            #[cfg(feature = "faiss-ivf")]
+            ivf_rerank: false,
         })
     }
 
@@ -434,7 +439,15 @@ impl SegmentSet {
         #[cfg(feature = "faiss-ivf")]
         if let Some(ivfs) = self.ivf_views() {
             return scan::scan_ivf(
-                &set, &ivfs, query, &prepared, request, also, penalties, cancel,
+                &set,
+                &ivfs,
+                query,
+                &prepared,
+                request,
+                also,
+                penalties,
+                cancel,
+                self.ivf_rerank,
             );
         }
         scan::scan_with_penalties(&set, &prepared, request, also, penalties, cancel)
@@ -445,6 +458,14 @@ impl SegmentSet {
     #[cfg(feature = "faiss-ivf")]
     pub fn set_use_ivf(&mut self, on: bool) {
         self.use_ivf = on;
+    }
+
+    /// Whether the candidates an IVF search returns are scored again from the segment's
+    /// own vectors, so every hit's score is the exact scan's and the IVF only decides which
+    /// slots are weighed. Off by default: hits then carry the index's 8-bit scores.
+    #[cfg(feature = "faiss-ivf")]
+    pub fn set_ivf_rerank(&mut self, on: bool) {
+        self.ivf_rerank = on;
     }
 
     /// How many segments have an IVF index open.
