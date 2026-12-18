@@ -1,16 +1,20 @@
-//! A segment's vectors as its IVF index holds them: the 8-bit code of each slot, found by
-//! the list the runs table names and a binary search of that list's ascending ids, scored
+//! A segment's vectors as its IVF index holds them: the code of each slot, found by the
+//! list the runs table names and a binary search of that list's ascending ids, scored
 //! against a query or decoded.
 //!
 //! What scores a single slot of a segment searched through its index — one a filter
 //! gathers, one a host names — so every slot of it is scored on the index's scale; and
 //! what a vectorless segment has instead of VECTORS. Pure Rust: no FAISS call.
 //!
+//! Only 8-bit codes score a slot well enough to stand in for VECTORS
+//! ([`CodeKind::scores_alone`]): an index of coarser codes opens only beside a segment that
+//! keeps its vectors, which then score every slot.
+//!
 //! An index built over rotated vectors holds `R·x` for each `x`, with `R` beside it in
 //! `<id>.ivf.rot`; [`IvfVectors::index_query`] is the one place a query becomes `R·q`, and
 //! [`IvfVectors::decode`] turns a code back with `Rᵀ`.
 
-use super::layout::{IvfLayout, QueryScorer};
+use super::layout::{CodeKind, IvfLayout, QueryScorer};
 use super::runs::Runs;
 use crate::errors::VectorStoreError;
 use crate::semantic::oxv::reader::Segment;
@@ -122,8 +126,8 @@ impl IvfVectors {
     ///
     /// [`VectorStoreError::OpenFailed`] when the files are there but describe another
     /// segment or, for a vectorless segment, another index or rotation than the ones it
-    /// names; a rotation of another index; whatever [`IvfLayout::open`] and [`Runs::open`]
-    /// refuse.
+    /// names, or an index whose codes do not score alone; a rotation of another index;
+    /// whatever [`IvfLayout::open`] and [`Runs::open`] refuse.
     pub fn open_beside(segment: &Segment) -> Result<Option<Self>, VectorStoreError> {
         let (index, runs) = sidecar_paths(segment.path());
         if !index.exists() {
@@ -142,6 +146,17 @@ impl IvfVectors {
                     segment.path().display(),
                     segment.slot_count(),
                     segment.codec().dim()
+                ),
+            });
+        }
+        if !segment.has_vectors() && !layout.kind().scores_alone() {
+            return Err(VectorStoreError::OpenFailed {
+                reason: format!(
+                    "{} keeps its vectors in its IVF index, and {} holds {} codes, which only \
+                     pick candidates",
+                    segment.path().display(),
+                    index.display(),
+                    layout.kind()
                 ),
             });
         }
@@ -197,6 +212,11 @@ impl IvfVectors {
 
     pub fn layout(&self) -> &IvfLayout {
         &self.layout
+    }
+
+    /// How the index codes the segment's vectors.
+    pub fn kind(&self) -> CodeKind {
+        self.layout.kind()
     }
 
     pub fn runs(&self) -> &Runs {

@@ -1,8 +1,15 @@
 //! The IVF index beside a segment: a FAISS `IndexIVFScalarQuantizer` (inner product, 8-bit
 //! codes) whose ids are the segment's slots, and the tables a search reads with it.
 //!
-//! * [`layout`] reads the index file's own bytes: list offsets, scalar-quantizer ranges,
-//!   centroids. Pure Rust, compiled into every build.
+//! A segment that keeps its VECTORS may ship a smaller index instead — 4-bit codes, or a
+//! product quantizer (`IndexIVFPQ`) — which only picks candidates: every slot it reaches is
+//! scored from VECTORS, and a filtered search scans exactly, whatever the set's switches
+//! say ([`layout::CodeKind::scores_alone`]); the candidates it hands over grow as its codes
+//! coarsen ([`layout::CodeKind::candidates`]). No segment leaves its vectors to one.
+//!
+//! * [`layout`] reads the index file's own bytes: list offsets, the scalar quantizer's
+//!   ranges or the product quantizer's centroids, the coarse centroids. Pure Rust, compiled
+//!   into every build.
 //! * [`runs`] maps each book of the segment to its slots' runs inside the lists, so a
 //!   search filtered to a few books scans exactly those codes.
 //!   It also names each slot's list, which [`vectors`] reads to find and score one slot's

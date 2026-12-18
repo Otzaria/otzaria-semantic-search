@@ -7,12 +7,12 @@
 
 use super::*;
 use crate::semantic::chunk_key::ChunkKey;
-use crate::semantic::ivf::faiss::{write_test_index, write_test_index_on};
+use crate::semantic::ivf::faiss::{write_test_index, write_test_index_of, write_test_index_on};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::ivf::sidecar_paths;
 use crate::semantic::oxv::testing::{key, spec, write_segment_in, Random, TempDir, TestBook};
-use crate::semantic::resolve::BookSet;
+use crate::semantic::resolve::{BookSet, SlotRef};
 use crate::semantic::versioning::{test_identity, test_provenance, StoreIdentity};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -158,6 +158,8 @@ fn vectors(segment: &Segment) -> Vec<f32> {
 enum Index<'a> {
     /// Trained on the segment's own vectors, `nlist` lists.
     Trained(usize),
+    /// Trained on the segment's own vectors, of the factory's description — `IVF16,PQ8`.
+    Described(&'a str),
     /// On the quantizer of the index at this path: a delta's `--base-index`.
     On(&'a Path),
 }
@@ -167,6 +169,10 @@ fn index_beside(segment: &Segment, how: Index<'_>) {
     let (index, runs) = sidecar_paths(segment.path());
     match how {
         Index::Trained(nlist) => write_test_index(&index, DIM, nlist, &vectors(segment)),
+        Index::Described(description) => {
+            let vectors = vectors(segment);
+            write_test_index_of(&index, DIM, description, &vectors, &vectors);
+        }
         Index::On(base) => write_test_index_on(&index, base, &vectors(segment)),
     }
     let layout = IvfLayout::open(&index).unwrap();
@@ -601,4 +607,91 @@ fn filters_scan_exactly_when_the_index_is_kept_to_unfiltered_searches() {
     let unfiltered_exact = set.scan(&query, &request(None, 25), &cancel).unwrap();
     assert_alike(&unfiltered_exact, &unfiltered_ivf, ON_BASE);
     assert!(!filtered.is_empty());
+}
+
+/// A base and a delta indexed on one quantizer of codes coarser than SQ8 — what
+/// `--codes sq4|pq64` builds for segments that keep their vectors. Under the default
+/// switches (rerank off, filters through the indexes) the codes only pick candidates: every
+/// hit, `decode_slot` and `score_slots_many` carry the exact scan's scores, and a filter
+/// scans exactly. A compaction carries the codes over.
+#[test]
+fn compact_codes_beside_full_segments_answer_as_the_scan() {
+    use crate::semantic::ivf::layout::CodeKind;
+    for (description, kind) in [
+        (format!("IVF{NLIST},SQ4"), CodeKind::Sq4),
+        (format!("IVF{NLIST},PQ8"), CodeKind::Pq { m: 8 }),
+    ] {
+        let work = TempDir::new("ivf_set_compact");
+        let (dir, base, _) = installed(&work);
+        {
+            let set = SegmentSet::open(&dir).unwrap();
+            index_beside(&set.segments()[0], Index::Described(&description));
+            index_beside(&set.segments()[1], Index::On(&sidecar_paths(&base).0));
+        }
+        let mut set = SegmentSet::open(&dir).unwrap();
+        assert_eq!(set.ivf_segments(), 2);
+        let live = set.info().slots_live as usize;
+        let cancel = CancellationToken::new();
+        let mut random = Random(77);
+        for _ in 0..3 {
+            let query = random.unit(DIM);
+            let (exact, via_ivf) = both(&mut set, &query, None, live + 10);
+            assert_eq!(exact, via_ivf, "{description}");
+            let (exact, via_ivf) = both(&mut set, &query, None, 10);
+            let scores: BTreeMap<_, _> = exact.iter().map(|hit| (hit.key, hit.score)).collect();
+            let shared: Vec<_> = via_ivf
+                .iter()
+                .filter(|hit| scores.contains_key(&hit.key))
+                .collect();
+            assert!(shared.len() >= 9, "{description}: {} of 10", shared.len());
+            assert!(shared.iter().all(|hit| hit.score == scores[&hit.key]));
+            for filter in [books([0]), books([8]), books([1, 3]), books([0, 1, 5, 8])] {
+                for k in [25, live] {
+                    let (exact, via_ivf) = both(&mut set, &query, Some(&filter), k);
+                    assert_eq!(exact, via_ivf, "{description}");
+                }
+            }
+
+            let named: Vec<SlotRef> = exact
+                .iter()
+                .map(|hit| SlotRef {
+                    seg: hit.seg,
+                    slot: hit.slot,
+                    key: hit.key,
+                })
+                .collect();
+            let queries = [query.as_slice()];
+            set.set_use_ivf(true);
+            let through = set.score_slots_many(&queries, &named, PENALTY, &cancel);
+            let mut decoded = Vec::new();
+            for slot in &named {
+                let mut out = vec![0f32; DIM];
+                assert!(set.decode_slot(slot, &mut out));
+                decoded.push(out);
+            }
+            set.set_use_ivf(false);
+            let scanned = set.score_slots_many(&queries, &named, PENALTY, &cancel);
+            assert_eq!(through.unwrap(), scanned.unwrap());
+            for (slot, through) in named.iter().zip(&decoded) {
+                let mut out = vec![0f32; DIM];
+                assert!(set.decode_slot(slot, &mut out));
+                assert_eq!(&out, through);
+            }
+            set.set_use_ivf(true);
+        }
+
+        drop(set);
+        compact_now(&dir);
+        let mut set = SegmentSet::open(&dir).unwrap();
+        assert_eq!(
+            set.ivf_segments(),
+            1,
+            "the {description} index is carried over"
+        );
+        let carried = IvfLayout::open(&sidecar_paths(set.segments()[0].path()).0).unwrap();
+        assert_eq!(carried.kind(), kind);
+        let live = set.info().slots_live as usize;
+        let (exact, via_ivf) = both(&mut set, &random.unit(DIM), None, live);
+        assert_eq!(exact, via_ivf, "{description}");
+    }
 }

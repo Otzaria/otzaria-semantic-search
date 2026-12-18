@@ -496,7 +496,9 @@ impl SegmentSet {
     /// slot scored from them as the exact scan scores it — the candidates the IVF returns,
     /// the slots a filter gathers or a host names, `decode_slot` — so the IVF only decides
     /// which slots are weighed. Off by default: every slot of an indexed segment then
-    /// carries the index's 8-bit score, as a vectorless segment's always does.
+    /// carries the index's 8-bit score, as a vectorless segment's always does — except a
+    /// segment whose index holds coarser codes (SQ4, PQ), which only pick candidates and is
+    /// always scored from its vectors.
     #[cfg(feature = "faiss-ivf")]
     pub fn set_ivf_rerank(&mut self, on: bool) {
         self.ivf_rerank = on;
@@ -505,7 +507,8 @@ impl SegmentSet {
     /// Whether a search filtered to some books goes through the IVF indexes of segments
     /// that hold their vectors. On by default; off, those segments scan exactly the
     /// filter's slots — contiguous runs of their VECTORS — and only vectorless segments
-    /// are probed.
+    /// are probed. A segment whose index holds coarser codes than SQ8 is scanned so under a
+    /// filter regardless: its codes cannot score the filter's slots.
     #[cfg(feature = "faiss-ivf")]
     pub fn set_ivf_for_filters(&mut self, on: bool) {
         self.ivf_for_filters = on;
@@ -519,14 +522,16 @@ impl SegmentSet {
 
     /// Segment `seg`'s index, when searches go through it: always for a vectorless
     /// segment, and for one with its own vectors while IVF searches are on and its codec's
-    /// ranks compare with the index's cosines.
+    /// ranks compare with the index's cosines — under a filter, only while filters go
+    /// through indexes and its codes score slots alone. How the slots it reaches are then
+    /// scored is [`scan::ranks_through_index`]'s to decide.
     #[cfg(feature = "faiss-ivf")]
     fn ivf_in_use(&self, seg: usize, filtered: bool) -> Option<&crate::semantic::ivf::SegmentIvf> {
         let segment = &self.segments[seg];
-        self.ivf[seg].as_ref().filter(|_| {
+        self.ivf[seg].as_ref().filter(|ivf| {
             !segment.has_vectors()
                 || (self.use_ivf
-                    && (self.ivf_for_filters || !filtered)
+                    && (!filtered || (self.ivf_for_filters && ivf.vectors().kind().scores_alone()))
                     && segment.codec().ranks_are_cosines())
         })
     }
@@ -838,7 +843,7 @@ impl SegmentSet {
             return false;
         }
         if let Some(index) = self.slot_indexes(false)[slot.seg as usize]
-            .filter(|_| scan::ranks_through_index(segment, self.ivf_rerank()))
+            .filter(|index| scan::ranks_through_index(segment, index, self.ivf_rerank()))
         {
             return match index.decode(slot.slot, out) {
                 Ok(()) => true,

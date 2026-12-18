@@ -1,7 +1,9 @@
 use super::*;
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
-use crate::semantic::ivf::faiss::{write_test_index, write_test_index_trained_on};
+use crate::semantic::ivf::faiss::{
+    write_test_index, write_test_index_of, write_test_index_trained_on,
+};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::ivf::vectors::{rotation_path, sidecar_paths};
@@ -30,6 +32,23 @@ fn fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
 /// [`fixture`] with its index holding `R·x` for every vector `x`, and `R` beside it.
 fn rotated_fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
     fixture_in(dir, Some(&rotation(DIM, 3)))
+}
+
+/// [`fixture`] with an index of the factory's `description` — `IVF8,SQ4`, `IVF8,PQ8`.
+fn compact_fixture(dir: &TempDir, description: &str) -> (Segment, SegmentIvf) {
+    let (segment, _) = fixture(dir);
+    let (index, runs) = sidecar_paths(segment.path());
+    std::fs::remove_file(&index).unwrap();
+    let vectors = vectors_of(&segment);
+    write_test_index_of(&index, DIM, description, &vectors, &vectors);
+    let layout = IvfLayout::open(&index).unwrap();
+    build_runs(&layout, &segment).unwrap().write(&runs).unwrap();
+    let ivf = SegmentIvf::open_beside(&segment).unwrap().unwrap();
+    (segment, ivf)
+}
+
+fn compact_descriptions() -> [String; 2] {
+    [format!("IVF{NLIST},SQ4"), format!("IVF{NLIST},PQ8")]
 }
 
 fn fixture_in(dir: &TempDir, rotation: Option<&[f32]>) -> (Segment, SegmentIvf) {
@@ -654,4 +673,99 @@ fn a_rotated_index_holds_a_vectorless_segments_vectors() {
     other[last] ^= 1;
     std::fs::write(&rot, other).unwrap();
     assert!(SegmentIvf::open_beside(&vectorless).is_err());
+}
+
+/// An index of coarser codes than SQ8 only picks candidates: every slot it reaches, filtered
+/// or not, is scored from the segment's vectors, rerank asked for or not.
+#[test]
+fn compact_codes_are_rescored_from_the_vectors_whatever_rerank_says() {
+    for description in compact_descriptions() {
+        let dir = TempDir::new("ivf_segment_compact");
+        let (segment, ivf) = compact_fixture(&dir, &description);
+        assert!(!ivf.vectors().kind().scores_alone(), "{description}");
+        let views = [view(&segment)];
+        let few = books([1, 2, 3]);
+        let broad = books(0..21);
+        for (seed, filter) in [(5, None), (6, Some(&few)), (7, Some(&broad))] {
+            let query = Random(seed).unit(DIM);
+            for rerank in [false, true] {
+                let (exact, via_ivf) =
+                    compare(&views, &[Some(&ivf)], &query, filter, 30_000, rerank);
+                assert_eq!(exact, via_ivf, "{description}");
+            }
+        }
+        // The best few: picked by the codes, scored as the scan scores them.
+        let (shared, total) = shared_best(&views, &[Some(&ivf)], true, 20, 10);
+        assert!(
+            shared * 10 >= total * 9,
+            "{description}: {shared} of {total}"
+        );
+        let (unasked, _) = shared_best(&views, &[Some(&ivf)], false, 20, 10);
+        assert_eq!(unasked, shared, "{description}");
+    }
+}
+
+/// A vectorless segment's index scores every slot alone: coarser codes cannot, so a segment
+/// is not stripped to them, and one whose index was swapped for them does not open.
+#[test]
+fn compact_codes_never_hold_a_vectorless_segments_vectors() {
+    use crate::semantic::ivf::strip::strip_beside;
+    let dir = TempDir::new("ivf_segment_compact_vectorless");
+    let (segment, ivf) = compact_fixture(&dir, &format!("IVF{NLIST},SQ4"));
+    drop(ivf);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let error = strip_beside(&segment, &out).unwrap_err().to_string();
+    assert!(
+        error.contains("SQ4 codes, which only pick candidates"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+
+    let plain = TempDir::new("ivf_segment_compact_vectorless_plain");
+    let (segment, ivf) = fixture(&plain);
+    drop(ivf);
+    let stripped = strip_beside(&segment, &out).unwrap();
+    let vectorless = Segment::open(&stripped.segment.path).unwrap();
+    // The stripped index may be a hard link to the full segment's: replaced, not rewritten.
+    std::fs::remove_file(&stripped.index).unwrap();
+    let vectors = vectors_of(&segment);
+    write_test_index_of(
+        &stripped.index,
+        DIM,
+        &format!("IVF{NLIST},PQ8"),
+        &vectors,
+        &vectors,
+    );
+    let error = SegmentIvf::open_beside(&vectorless)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("PQ8 codes, which only pick candidates"),
+        "{error}"
+    );
+}
+
+/// Coarser codes are searched as FAISS searches them — 4-bit ones scanned in Rust over the
+/// lists FAISS would probe: the same best codes, at the scores FAISS gives them.
+#[test]
+fn compact_codes_are_searched_as_faiss_searches_them() {
+    for description in compact_descriptions() {
+        let dir = TempDir::new("ivf_segment_compact_search");
+        let (_segment, ivf) = compact_fixture(&dir, &description);
+        let mut random = Random(31);
+        for _ in 0..10 {
+            let query = random.unit(DIM);
+            let ours = ivf.search(&query, 40).unwrap();
+            let theirs = ivf.faiss.search(&query, 40, NPROBE, None).unwrap();
+            assert_eq!(ours.len(), 40);
+            assert!(ours.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+            for (a, b) in ours.iter().zip(&theirs) {
+                assert!((a.1 - b.1).abs() < 1e-4, "{description}: {a:?} vs {b:?}");
+            }
+            let wanted: std::collections::HashSet<u32> = theirs.iter().map(|h| h.0).collect();
+            let shared = ours.iter().filter(|h| wanted.contains(&h.0)).count();
+            assert!(shared >= 38, "{description}: {shared} of 40");
+        }
+    }
 }

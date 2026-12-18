@@ -34,9 +34,11 @@ pub struct Stripped {
 ///
 /// # Errors
 ///
-/// [`VectorStoreError::OpenFailed`] when the segment has no index beside it, or one that
-/// does not describe it; [`VectorStoreError::CommitFailed`] when a file cannot be written
-/// or `segment` cannot be stripped ([`strip_vectors`]); what opening the result refuses.
+/// [`VectorStoreError::OpenFailed`] when the segment has no index beside it, one that
+/// does not describe it, or one whose codes only pick candidates
+/// ([`CodeKind::scores_alone`](super::layout::CodeKind::scores_alone));
+/// [`VectorStoreError::CommitFailed`] when a file cannot be written or `segment` cannot be
+/// stripped ([`strip_vectors`]); what opening the result refuses.
 pub fn strip_beside(segment: &Segment, out_dir: &Path) -> Result<Stripped, VectorStoreError> {
     let commit = |what: &str, error: std::io::Error| VectorStoreError::CommitFailed {
         reason: format!("{what}: {error}"),
@@ -61,6 +63,18 @@ pub fn strip_beside(segment: &Segment, out_dir: &Path) -> Result<Stripped, Vecto
                 segment.path().display(),
                 segment.slot_count(),
                 segment.codec().dim()
+            ),
+        });
+    }
+
+    if !layout.kind().scores_alone() {
+        return Err(VectorStoreError::OpenFailed {
+            reason: format!(
+                "{} holds {} codes, which only pick candidates for the vectors {} keeps: they \
+                 cannot stand in for them",
+                index_path.display(),
+                layout.kind(),
+                segment.path().display()
             ),
         });
     }

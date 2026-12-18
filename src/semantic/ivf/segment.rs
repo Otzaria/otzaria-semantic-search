@@ -5,6 +5,7 @@
 //! index built over rotated vectors (`<id>.ivf.rot`).
 
 use super::faiss::FaissIvf;
+use super::layout::CodeKind;
 use super::prefetch;
 use super::runs::Run;
 use super::vectors::{sidecar_paths, IvfVectors};
@@ -68,13 +69,58 @@ impl SegmentIvf {
         self.vectors.rotated()
     }
 
-    /// The best `k` slots of the segment for `query`, best first. The centroids and the
-    /// probed lists are asked for before FAISS reads them: it maps the file for random
-    /// access, which would otherwise fault them in one page at a time.
+    /// The best `k` slots of the segment for `query`, best first, by their codes' scores.
+    /// The centroids and the probed lists are asked for before they are read: FAISS maps the
+    /// file for random access, which would otherwise fault them in one page at a time.
+    ///
+    /// FAISS scans the [`NPROBE`] lists — except lists of 4-bit codes, scanned here over the
+    /// same lists with the same results: FAISS decodes those one component at a time on
+    /// ARM. On the real library (Apple M4, warm) its 4-bit search took 14.4 ms where
+    /// its 8-bit one takes 4.7, and this scan 3.9.
     pub fn search(&self, query: &[f32], k: usize) -> Result<Vec<(u32, f32)>, VectorStoreError> {
         let query = self.vectors.index_query(query);
-        self.prefetch_probed(&query)?;
+        let lists = self.prefetch_probed(&query)?;
+        if self.vectors.kind() == CodeKind::Sq4 {
+            return self.best_in_lists(&query, &lists, k);
+        }
         self.faiss.search(&query, k, NPROBE, None)
+    }
+
+    /// The best `k` codes of `lists` for `query`, best first — ties by slot.
+    fn best_in_lists(
+        &self,
+        query: &[f32],
+        lists: &[(u32, f32)],
+        k: usize,
+    ) -> Result<Vec<(u32, f32)>, VectorStoreError> {
+        let layout = self.vectors.layout();
+        let scorer = layout.scorer(query)?;
+        let total = lists
+            .iter()
+            .map(|&(list, _)| layout.list_len(list as usize))
+            .sum();
+        let mut scores = Vec::with_capacity(total);
+        let mut slots = Vec::with_capacity(total);
+        for &(list, _) in lists {
+            let list = list as usize;
+            scorer.score_run(list, 0, layout.list_len(list), &mut scores);
+            for id in layout.ids(list).iter() {
+                slots.push(u32::try_from(id).map_err(|_| VectorStoreError::Corrupted {
+                    reason: format!(
+                        "IVF index {}: list {list} holds id {id}, not a slot",
+                        layout.path().display()
+                    ),
+                })?);
+            }
+        }
+        let mut found: Vec<(u32, f32)> = slots.into_iter().zip(scores).collect();
+        let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if found.len() > k {
+            found.select_nth_unstable_by(k, order);
+            found.truncate(k);
+        }
+        found.sort_unstable_by(order);
+        Ok(found)
     }
 
     /// The vectors with a record in `books` (indexes into the segment's books), each once
@@ -146,7 +192,8 @@ impl SegmentIvf {
         Ok(out)
     }
 
-    fn prefetch_probed(&self, query: &[f32]) -> Result<(), VectorStoreError> {
+    /// The [`NPROBE`] lists nearest `query`, asked for ahead where they were not before.
+    fn prefetch_probed(&self, query: &[f32]) -> Result<Vec<(u32, f32)>, VectorStoreError> {
         self.prefetch_centroids();
         let lists = self.faiss.coarse(query, NPROBE)?;
         let cold = lists
@@ -155,7 +202,7 @@ impl SegmentIvf {
             .filter(|&list| !self.prefetched[list + 1].swap(true, Ordering::Relaxed));
         let layout = self.vectors.layout();
         layout.willneed(prefetch::lists(layout, cold, true));
-        Ok(())
+        Ok(lists)
     }
 
     fn prefetch_centroids(&self) {

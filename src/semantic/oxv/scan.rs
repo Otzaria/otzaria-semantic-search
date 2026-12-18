@@ -16,10 +16,12 @@
 //! is scored as the scan scores, and the best `k` of them are merged into its hits — beside
 //! them, never in their place.
 //!
-//! A segment searched through its IVF index ([`scan_ivf`]) has every slot scored on the
+//! A segment searched through its IVF index (`scan_ivf`) has every slot scored on the
 //! index's scale: those the index returns, and single slots — gathered by a filter, named
 //! by a host — through [`IvfVectors`], never from VECTORS. A vectorless segment has no
-//! other way to be scored, and the exact scan refuses one.
+//! other way to be scored, and the exact scan refuses one. The exceptions score a segment
+//! that keeps its VECTORS from them, the index only picking candidates: rerank, and an
+//! index of codes coarser than SQ8 (`ranks_through_index`).
 //!
 //! The ranking is a total order — score, then key, then where the slot is — computed in
 //! integers (the `kernel` module), so the same vectors give the same hits in the same order on
@@ -374,23 +376,21 @@ fn scan_all(
     }
 }
 
-/// How many candidates an IVF search asks for per hit wanted: a window penalty can push
-/// raw leaders out of the top `k`, so it is applied to more than `k` before they are cut.
-#[cfg(feature = "faiss-ivf")]
-const IVF_OVERSAMPLE: usize = 4;
-
 /// [`scan_with_penalties`] where some segments carry an IVF index (`ivfs`, one entry per
 /// segment): those are searched through it with the raw `query`, every other one is
 /// scanned, and both kinds of candidate meet in one top `k` after the same penalties.
-/// The IVF scores its 8-bit codes, not the segment's: its scores are cosines, so only a
+/// The IVF scores its codes, not the segment's: its scores are cosines, so only a
 /// codec whose ranks are cosines too ([`QueryScorer::Rotated`], [`QueryScorer::Float`])
 /// can merge them; any other is scanned in full — which a vectorless segment refuses.
 ///
 /// Under a filter the IVF scores the slots its books' runs cover — primary and extra —
 /// and, one by one, those foreign records of later segments resolve to; then the slots of
 /// `also`. Each is scored as [`SlotRanker`] decides: through the index, so a full and a
-/// vectorless segment answer alike — or, with `rerank`, from a full segment's own vector
-/// as the exact scan scores it, the IVF then only picking the candidates.
+/// vectorless segment answer alike — or, with `rerank` or codes coarser than SQ8, from a
+/// full segment's own vector as the exact scan scores it, the IVF then only picking the
+/// candidates, as many as [`CodeKind::candidates`] says for its codes.
+///
+/// [`CodeKind::candidates`]: crate::semantic::ivf::layout::CodeKind::candidates
 #[cfg(feature = "faiss-ivf")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_ivf(
@@ -512,13 +512,12 @@ impl IvfScan<'_, '_> {
             self.offer(&mut top, seg, slot, rank);
         }
 
-        let wanted = k.saturating_mul(IVF_OVERSAMPLE).max(k + 64);
         for (seg, ivf) in self.ivfs.iter().enumerate() {
             let Some(ivf) = ivf else { continue };
             self.cancel.check_scan_cancelled()?;
             let view = &set.segments[seg];
             let found = match request.books {
-                None => ivf.search(self.query, wanted)?,
+                None => ivf.search(self.query, ivf.vectors().kind().candidates(k))?,
                 Some(books) => {
                     let admitted: Vec<usize> = view
                         .segment
@@ -626,11 +625,12 @@ impl<'a, S: Scorer> SlotRanker<'a, S> {
         }
     }
 
-    /// The segments with an entry in `indexes` through it, with the raw `query` — except,
-    /// with `rerank`, a segment that holds its vectors, which is scored from them as the
-    /// exact scan scores it. A vectorless segment has nothing else, and ignores `rerank`. A
-    /// codec whose ranks are not cosines keeps to VECTORS, which a vectorless segment has
-    /// not.
+    /// The segments with an entry in `indexes` through it, with the raw `query` — except
+    /// a segment that holds its vectors and either `rerank` asks for them or its index's
+    /// codes do not score alone, which is scored from them as the exact scan scores it
+    /// ([`ranks_through_index`]). A vectorless segment has nothing else, and ignores
+    /// `rerank`. A codec whose ranks are not cosines keeps to VECTORS, which a vectorless
+    /// segment has not.
     ///
     /// # Errors
     ///
@@ -648,7 +648,7 @@ impl<'a, S: Scorer> SlotRanker<'a, S> {
             .segments
             .iter()
             .map(|view| match indexes.next().flatten() {
-                Some(index) if S::COSINES && ranks_through_index(view.segment, rerank) => {
+                Some(index) if S::COSINES && ranks_through_index(view.segment, index, rerank) => {
                     index.scorer(query).map(Some)
                 }
                 _ if !view.segment.has_vectors() => Err(vectorless(view.segment)),
@@ -688,10 +688,14 @@ impl<'a, S: Scorer> SlotRanker<'a, S> {
     }
 }
 
-/// Whether a segment searched through its index has its slots scored through it: always,
-/// unless `rerank` scores a segment that holds its vectors from them.
-pub(crate) fn ranks_through_index(segment: &Segment, rerank: bool) -> bool {
-    !(rerank && segment.has_vectors())
+/// Whether a segment searched through `index` has its slots scored through it: always,
+/// unless it holds its vectors and they score it instead — asked for by `rerank`, and
+/// forced by codes too coarse to rank by alone ([`CodeKind::scores_alone`]), which then
+/// only pick the candidates.
+///
+/// [`CodeKind::scores_alone`]: crate::semantic::ivf::layout::CodeKind::scores_alone
+pub(crate) fn ranks_through_index(segment: &Segment, index: &IvfVectors, rerank: bool) -> bool {
+    !(segment.has_vectors() && (rerank || !index.kind().scores_alone()))
 }
 
 fn vectorless(segment: &Segment) -> VectorStoreError {
