@@ -529,13 +529,8 @@ impl Segment {
             map,
         };
         // Searches read OCCURRENCES by key, a few scattered rows a lookup: read-around
-        // would fetch a window about each. Full passes ask for the section themselves.
-        #[cfg(unix)]
-        if let Some(rows) = &segment.occurrences {
-            let _ = segment
-                .map
-                .advise_range(memmap2::Advice::Random, rows.start, rows.len());
-        }
+        // would fetch a window about each. Full passes advise it otherwise while they run.
+        segment.advise_occurrences(false);
         segment.check_records()?;
         Ok(segment)
     }
@@ -604,7 +599,7 @@ impl Segment {
         cancel: &CancellationToken,
         mut progress: impl FnMut(u64),
     ) -> Result<(), VectorStoreError> {
-        self.read_ahead_occurrences();
+        let _whole = InFull::new(self);
         let crcs = &self.map[self.block_crcs.clone()];
         let mut index = 0usize;
         for (kind, section) in &self.blocksummed {
@@ -631,22 +626,38 @@ impl Segment {
         self.check_occurrences(cancel)
     }
 
-    /// For a search that looks up many keys — one under a filter — ask once for all of
-    /// OCCURRENCES ahead, so its lookups find the rows read in rather than fault each.
+    /// For a search that looks up many keys — one under a filter — read all of OCCURRENCES
+    /// into the page cache once, on a thread of its own, so its lookups and the next find
+    /// the rows there rather than fault each in. A plain read: advice to the same effect is
+    /// capped at one read-ahead window, and does nothing on Windows.
     pub fn want_occurrences(&self) {
-        if !self.occurrences_wanted.load(Ordering::Relaxed)
-            && !self.occurrences_wanted.swap(true, Ordering::Relaxed)
+        if self.occurrences_wanted.load(Ordering::Relaxed)
+            || self.occurrences_wanted.swap(true, Ordering::Relaxed)
         {
-            self.read_ahead_occurrences();
+            return;
         }
+        let Some(rows) = self.occurrences.clone() else {
+            return;
+        };
+        let path = self.path.clone();
+        let _ = std::thread::Builder::new()
+            .name("occurrences-read-ahead".into())
+            .spawn(move || read_through(&path, rows));
     }
 
-    /// A pass over every OCCURRENCES row: the advice that keeps lookups from reading around
-    /// them would otherwise have it fault one page at a time.
-    fn read_ahead_occurrences(&self) {
+    /// How OCCURRENCES is about to be read: in full, or by key.
+    fn advise_occurrences(&self, in_full: bool) {
+        #[cfg(unix)]
         if let Some(rows) = &self.occurrences {
-            crate::semantic::ivf::prefetch::willneed(&self.map, std::iter::once(rows.clone()));
+            let advice = if in_full {
+                memmap2::Advice::Sequential
+            } else {
+                memmap2::Advice::Random
+            };
+            let _ = self.map.advise_range(advice, rows.start, rows.len());
         }
+        #[cfg(not(unix))]
+        let _ = in_full;
     }
 
     /// Every OCCURRENCES row: zero reserved bytes and a known role, a book and hint that
@@ -928,13 +939,16 @@ impl Segment {
     }
 
     pub fn occurrences(&self) -> impl Iterator<Item = super::occurrence::Occurrence> + '_ {
-        self.read_ahead_occurrences();
+        let whole = InFull::new(self);
         let key_len = self.key_len;
         self.occurrences
             .as_ref()
             .map_or(&[][..], |range| &self.map[range.clone()])
             .chunks_exact(occurrence_len(self.header.format_version))
-            .map(move |row| super::occurrence::Occurrence::decode_with(row, key_len))
+            .map(move |row| {
+                let _ = &whole;
+                super::occurrence::Occurrence::decode_with(row, key_len)
+            })
             .filter(|occurrence| self.usable(occurrence))
     }
 
@@ -1128,6 +1142,42 @@ fn partition(count: usize, before: impl Fn(usize) -> bool) -> usize {
         }
     }
     low
+}
+
+/// OCCURRENCES advised for a full pass while this lives, and back to lookups after.
+struct InFull<'a>(&'a Segment);
+
+impl<'a> InFull<'a> {
+    fn new(segment: &'a Segment) -> Self {
+        segment.advise_occurrences(true);
+        Self(segment)
+    }
+}
+
+impl Drop for InFull<'_> {
+    fn drop(&mut self) {
+        self.0.advise_occurrences(false);
+    }
+}
+
+/// Read `range` of the file at `path` and drop the bytes: what is left is the page cache.
+fn read_through(path: &Path, range: Range<usize>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    if file.seek(SeekFrom::Start(range.start as u64)).is_err() {
+        return;
+    }
+    const CHUNK: usize = 1 << 20;
+    let mut buffer = vec![0u8; CHUNK];
+    let mut left = range.len();
+    while left > 0 {
+        match file.read(&mut buffer[..left.min(CHUNK)]) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => left -= read,
+        }
+    }
 }
 
 /// The rows of `0..count`, sorted by `key`, whose key is `wanted`.
