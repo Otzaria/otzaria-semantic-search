@@ -177,6 +177,10 @@ pub struct SegmentSet {
     /// On, the IVF only picks candidates, and the scan's scorer scores them.
     #[cfg(feature = "faiss-ivf")]
     ivf_rerank: bool,
+    /// Off, a filtered search scans the filter's slots of every segment that holds its
+    /// vectors instead of probing the index.
+    #[cfg(feature = "faiss-ivf")]
+    ivf_for_filters: bool,
 }
 
 impl std::fmt::Debug for SegmentSet {
@@ -400,6 +404,8 @@ impl SegmentSet {
             use_ivf: true,
             #[cfg(feature = "faiss-ivf")]
             ivf_rerank: false,
+            #[cfg(feature = "faiss-ivf")]
+            ivf_for_filters: true,
         })
     }
 
@@ -463,7 +469,7 @@ impl SegmentSet {
             reverse_links: &self.reverse,
         };
         #[cfg(feature = "faiss-ivf")]
-        if let Some(ivfs) = self.ivf_views() {
+        if let Some(ivfs) = self.ivf_views(request.books.is_some()) {
             return scan::scan_ivf(
                 &set,
                 &ivfs,
@@ -496,6 +502,15 @@ impl SegmentSet {
         self.ivf_rerank = on;
     }
 
+    /// Whether a search filtered to some books goes through the IVF indexes of segments
+    /// that hold their vectors. On by default; off, those segments scan exactly the
+    /// filter's slots — contiguous runs of their VECTORS — and only vectorless segments
+    /// are probed.
+    #[cfg(feature = "faiss-ivf")]
+    pub fn set_ivf_for_filters(&mut self, on: bool) {
+        self.ivf_for_filters = on;
+    }
+
     /// How many segments have an IVF index open.
     #[cfg(feature = "faiss-ivf")]
     pub fn ivf_segments(&self) -> usize {
@@ -506,32 +521,36 @@ impl SegmentSet {
     /// segment, and for one with its own vectors while IVF searches are on and its codec's
     /// ranks compare with the index's cosines.
     #[cfg(feature = "faiss-ivf")]
-    fn ivf_in_use(&self, seg: usize) -> Option<&crate::semantic::ivf::SegmentIvf> {
+    fn ivf_in_use(&self, seg: usize, filtered: bool) -> Option<&crate::semantic::ivf::SegmentIvf> {
         let segment = &self.segments[seg];
         self.ivf[seg].as_ref().filter(|_| {
-            !segment.has_vectors() || (self.use_ivf && segment.codec().ranks_are_cosines())
+            !segment.has_vectors()
+                || (self.use_ivf
+                    && (self.ivf_for_filters || !filtered)
+                    && segment.codec().ranks_are_cosines())
         })
     }
 
     #[cfg(feature = "faiss-ivf")]
-    fn ivf_views(&self) -> Option<Vec<Option<&crate::semantic::ivf::SegmentIvf>>> {
+    fn ivf_views(&self, filtered: bool) -> Option<Vec<Option<&crate::semantic::ivf::SegmentIvf>>> {
         let views: Vec<_> = (0..self.segments.len())
-            .map(|seg| self.ivf_in_use(seg))
+            .map(|seg| self.ivf_in_use(seg, filtered))
             .collect();
         views.iter().any(Option::is_some).then_some(views)
     }
 
     /// What scores each segment's single slots in place of its VECTORS: its index, where
     /// searches go through it.
-    fn slot_indexes(&self) -> Vec<Option<&crate::semantic::ivf::IvfVectors>> {
+    fn slot_indexes(&self, filtered: bool) -> Vec<Option<&crate::semantic::ivf::IvfVectors>> {
         #[cfg(feature = "faiss-ivf")]
         {
             (0..self.segments.len())
-                .map(|seg| self.ivf_in_use(seg).map(|ivf| ivf.vectors()))
+                .map(|seg| self.ivf_in_use(seg, filtered).map(|ivf| ivf.vectors()))
                 .collect()
         }
         #[cfg(not(feature = "faiss-ivf"))]
         {
+            let _ = filtered;
             vec![None; self.segments.len()]
         }
     }
@@ -550,7 +569,7 @@ impl SegmentSet {
             segments: &views,
             reverse_links: &self.reverse,
         };
-        let indexes = self.slot_indexes();
+        let indexes = self.slot_indexes(request.books.is_some());
         scan::scan_selected(
             &set,
             &indexes,
@@ -593,7 +612,7 @@ impl SegmentSet {
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<VectorHit>>, VectorStoreError> {
         #[cfg(feature = "faiss-ivf")]
-        if self.ivf_views().is_some() {
+        if self.ivf_views(request.books.is_some()).is_some() {
             return queries
                 .iter()
                 .map(|query| self.scan_with_penalties(query, request, &[], penalties, cancel))
@@ -818,7 +837,7 @@ impl SegmentSet {
         if !segment.key(slot.slot).same_text(slot.key) {
             return false;
         }
-        if let Some(index) = self.slot_indexes()[slot.seg as usize]
+        if let Some(index) = self.slot_indexes(false)[slot.seg as usize]
             .filter(|_| scan::ranks_through_index(segment, self.ivf_rerank()))
         {
             return match index.decode(slot.slot, out) {
@@ -859,7 +878,7 @@ impl SegmentSet {
         };
         scan::score_slots_many(
             &set,
-            &self.slot_indexes(),
+            &self.slot_indexes(false),
             self.codec(),
             &self.duplicate_slots,
             queries,
@@ -886,7 +905,7 @@ impl SegmentSet {
         };
         scan::score_selected_slots_many(
             &set,
-            &self.slot_indexes(),
+            &self.slot_indexes(false),
             self.codec(),
             queries,
             slots,

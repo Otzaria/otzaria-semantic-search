@@ -569,3 +569,36 @@ fn sidecars_of_other_bytes_under_the_same_id_are_not_used() {
     let (exact, via_ivf) = both(&mut set, &query, None, 4_000);
     assert_alike(&exact, &via_ivf, OWN);
 }
+
+#[test]
+fn filters_scan_exactly_when_the_index_is_kept_to_unfiltered_searches() {
+    let work = TempDir::new("ivf_set_filters_exact");
+    let (dir, base, _) = installed(&work);
+    {
+        let set = SegmentSet::open(&dir).unwrap();
+        index_beside(&set.segments()[0], Index::Trained(NLIST));
+        index_beside(&set.segments()[1], Index::On(&sidecar_paths(&base).0));
+    }
+    let mut set = SegmentSet::open(&dir).unwrap();
+    set.set_ivf_for_filters(false);
+    let cancel = CancellationToken::new();
+    for seed in 0..6u64 {
+        let query = vector_of(1_000 + seed);
+        for filter in [books([1]), books([0, 2, 3]), books(0..40)] {
+            let (exact, ivf) = both(&mut set, &query, Some(&filter), 25);
+            assert_eq!(exact, ivf, "seed {seed}");
+        }
+    }
+    // Unfiltered searches still go through the indexes.
+    set.set_ivf_for_filters(true);
+    let query = vector_of(7);
+    let filtered = set
+        .scan(&query, &request(Some(&books(0..40)), 25), &cancel)
+        .unwrap();
+    set.set_ivf_for_filters(false);
+    let unfiltered_ivf = set.scan(&query, &request(None, 25), &cancel).unwrap();
+    set.set_use_ivf(false);
+    let unfiltered_exact = set.scan(&query, &request(None, 25), &cancel).unwrap();
+    assert_alike(&unfiltered_exact, &unfiltered_ivf, ON_BASE);
+    assert!(!filtered.is_empty());
+}
