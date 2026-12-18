@@ -1,0 +1,522 @@
+//! The IVF sidecars of a base and a delta built as a release is: the CLI plans, embeds and
+//! assembles both under a fitted rotation, `tools/ivf/build_ivf.py` indexes the base from
+//! the warehouse and the delta on the base's quantizer, and `ivf-runs` maps their books.
+//! Installed as a client installs them, with the sidecars beside the segments, the set's
+//! searches through them answer as its exact scan.
+//!
+//! Ignored, and a no-op unless `OTZARIA_IVF_PYTHON` names a Python with numpy and
+//! faiss-cpu 1.16.1:
+//!
+//! ```text
+//! OTZARIA_IVF_PYTHON=…/bin/python cargo test --features faiss-ivf --test ivf_delta_cli -- --ignored
+//! ```
+
+#![cfg(feature = "faiss-ivf")]
+
+use otzaria_semantic_search::cancellation::CancellationToken;
+use otzaria_semantic_search::distribution::assemble::{RELEASE_FILE, SEGMENT_FILE};
+use otzaria_semantic_search::distribution::corpus::{CorpusIdentity, CorpusLine, CorpusLineRecord};
+use otzaria_semantic_search::semantic::chunk_key::ChunkKey;
+use otzaria_semantic_search::semantic::chunker::ChunkerConfig;
+use otzaria_semantic_search::semantic::oxv::scan::ScanRequest;
+use otzaria_semantic_search::semantic::resolve::{BookSet, VectorHit};
+use otzaria_semantic_search::semantic::segment_set::{
+    install_package, InstallExpectation, InstallSource, ReleaseManifest, SegmentSet,
+};
+use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage, TextIdentity};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_otzaria-semantic-search");
+const DIM: usize = 64;
+const AT: &str = "2026-10-02T00:00:00Z";
+
+fn run(args: &[&str]) -> (i32, String) {
+    let output = Command::new(BIN).args(args).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    (output.status.code().unwrap_or(-1), text)
+}
+
+fn ok(args: &[&str]) -> String {
+    let (code, text) = run(args);
+    assert_eq!(code, 0, "{args:?}:\n{text}");
+    text
+}
+
+/// Text `i`: eight Hebrew words, the first spelling `i`.
+fn text(i: usize) -> String {
+    let letter = |n: usize| char::from_u32(0x05D0 + (n % 22) as u32).unwrap();
+    let mut words = vec![(0..4u32)
+        .map(|d| letter(i / 22usize.pow(d) + d as usize))
+        .collect()];
+    words.extend((1..8).map(|w| (0..5).map(|k| letter(w * 5 + k)).collect::<String>()));
+    words.join(" ")
+}
+
+fn unit_vector(seed: &[u8]) -> Vec<f32> {
+    let mut state = u64::from_le_bytes(seed[..8].try_into().unwrap()) | 1;
+    let mut vector: Vec<f32> = (0..DIM)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        })
+        .collect();
+    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    vector.iter_mut().for_each(|x| *x /= norm);
+    vector
+}
+
+struct Work(PathBuf);
+
+impl Work {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().to_string()
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Library `version`'s corpus: `(book, [text])`.
+fn corpus(work: &Work, version: u32, books: &[(&str, &[usize])]) -> (String, String) {
+    let identity = work.path(&format!("v{version}-identity.json"));
+    std::fs::write(
+        &identity,
+        serde_json::to_vec(&CorpusIdentity {
+            text: TextIdentity::with_line_text_version(1),
+            library_version: version,
+            library_release_tag: format!("v{version}-20260930120000"),
+            document_id_scheme_version: 1,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut lines = String::new();
+    let mut line_id = 0;
+    for (book, texts) in books {
+        for i in *texts {
+            line_id += 1;
+            let line = CorpusLine {
+                semantic_text: None,
+                semantic_notes: Vec::new(),
+                source_book_key: book.to_string(),
+                title: String::new(),
+                reference: String::new(),
+                section_id: 1,
+                segment: 0,
+                is_pdf: false,
+                line_hash: 0,
+                content_hash: 1,
+                facets: Vec::new(),
+                text: text(*i),
+            };
+            lines += &serde_json::to_string(&CorpusLineRecord { line_id, line }).unwrap();
+            lines.push('\n');
+        }
+    }
+    let path = work.path(&format!("v{version}-lines.jsonl"));
+    std::fs::write(&path, lines).unwrap();
+    (identity, path)
+}
+
+/// What an external worker writes for a plan's embed.jsonl: vectors.f32 and keys.bin.
+fn worker_output(plan: &str, out: &Path) -> String {
+    std::fs::create_dir_all(out).unwrap();
+    let (mut vectors, mut keys) = (Vec::new(), Vec::new());
+    for line in std::fs::read_to_string(Path::new(plan).join("embed.jsonl"))
+        .unwrap()
+        .lines()
+    {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        let sha = Sha256::digest(record["embedding_text"].as_str().unwrap().as_bytes());
+        keys.extend_from_slice(&sha);
+        for value in unit_vector(&sha) {
+            vectors.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    std::fs::write(out.join("vectors.f32"), vectors).unwrap();
+    std::fs::write(out.join("keys.bin"), keys).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(Path::new(plan).join("embed-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    manifest["plan_sha256"].as_str().unwrap().to_string()
+}
+
+struct Build {
+    work: Work,
+    model: String,
+    chunking: String,
+    warehouse: String,
+}
+
+impl Build {
+    fn new(name: &str) -> Self {
+        let work = Work::new(name);
+        let chunking = work.path("chunking.json");
+        std::fs::write(
+            &chunking,
+            serde_json::to_vec(&ChunkerConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let model = work.path("model.json");
+        let identity = ModelIdentity {
+            family_id: "otzaria-cli-family".to_string(),
+            tokenizer_checksum: "b".repeat(64),
+            embedding_dim: DIM as u32,
+            pooling: "in-graph".to_string(),
+            max_tokens: 512,
+            query_max_tokens: None,
+            embedding_text_version: 1,
+            normalization_version: 1,
+            chunking_identity: ChunkerConfig::default().identity(),
+            query_packages: vec![
+                ModelPackage {
+                    checksum: "a".repeat(64),
+                    quantization: "int8".to_string(),
+                },
+                ModelPackage {
+                    checksum: "c".repeat(64),
+                    quantization: "fp32".to_string(),
+                },
+            ],
+        };
+        std::fs::write(&model, serde_json::to_vec(&identity).unwrap()).unwrap();
+        let warehouse = work.path("warehouse");
+        Self {
+            work,
+            model,
+            chunking,
+            warehouse,
+        }
+    }
+
+    /// Plan `version`, then embed and add to the warehouse whatever the plan lists.
+    fn step(&self, version: u32, books: &[(&str, &[usize])], previous: Option<&str>) -> String {
+        let work = &self.work;
+        let (corpus_identity, corpus_lines) = corpus(work, version, books);
+        let plan = work.path(&format!("plan-v{version}"));
+        let mut args: Vec<&str> = vec![
+            "plan",
+            "--corpus-identity",
+            &corpus_identity,
+            "--corpus-lines",
+            &corpus_lines,
+            "--model",
+            &self.model,
+            "--chunking",
+            &self.chunking,
+            "--out",
+            &plan,
+            "--created-at",
+            AT,
+        ];
+        if let Some(previous) = previous {
+            args.extend([
+                "--previous-ledger",
+                previous,
+                "--warehouse",
+                self.warehouse.as_str(),
+            ]);
+        }
+        ok(&args);
+        if std::fs::metadata(Path::new(&plan).join("embed.jsonl"))
+            .unwrap()
+            .len()
+            == 0
+        {
+            return plan;
+        }
+        let shard = work.0.join(format!("shard-v{version}"));
+        let plan_sha256 = worker_output(&plan, &shard);
+        let shard = shard.to_string_lossy().to_string();
+        ok(&[
+            "adopt-shard",
+            "--dir",
+            &shard,
+            "--model",
+            &self.model,
+            "--plan-sha256",
+            &plan_sha256,
+            "--worker-name",
+            "cli-test",
+            "--worker-version",
+            "1",
+            "--device",
+            "cpu",
+            "--ep",
+            "cpu",
+            "--mode",
+            "mock",
+        ]);
+        ok(&[
+            "warehouse-add",
+            "--warehouse",
+            &self.warehouse,
+            "--create",
+            "--model",
+            &self.model,
+            "--plan",
+            &plan,
+            "--shards",
+            &shard,
+            "--allow-non-semantic",
+        ]);
+        plan
+    }
+}
+
+fn release(dir: &str) -> (PathBuf, ReleaseManifest) {
+    let manifest = std::fs::read_to_string(Path::new(dir).join(RELEASE_FILE)).unwrap();
+    (
+        Path::new(dir).join(SEGMENT_FILE),
+        serde_json::from_str(&manifest).unwrap(),
+    )
+}
+
+fn install(set: &Path, dir: &str) {
+    let (segment, manifest) = release(dir);
+    let json = std::fs::read_to_string(Path::new(dir).join(RELEASE_FILE)).unwrap();
+    install_package(
+        set,
+        &InstallSource {
+            segment: &segment,
+            manifest_json: &json,
+        },
+        &InstallExpectation {
+            identity: manifest.identity.clone(),
+            published_manifest_sha256: None,
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
+}
+
+/// `build_ivf.py` beside `segment`, then `ivf-runs`.
+fn sidecars(python: &str, segment: &Path, warehouse: &str, base_index: Option<&Path>) -> PathBuf {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/ivf/build_ivf.py");
+    let mut command = Command::new(python);
+    command
+        .arg("-I")
+        .arg(&script)
+        .arg("--segment")
+        .arg(segment)
+        .arg("--warehouse")
+        .arg(warehouse);
+    match base_index {
+        Some(base) => command.arg("--base-index").arg(base),
+        None => command.args(["--nlist", "16"]),
+    };
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let index = segment.with_extension("ivf.faiss");
+    let runs = segment.with_extension("ivf.runs");
+    ok(&[
+        "ivf-runs",
+        "--segment",
+        &segment.to_string_lossy(),
+        "--index",
+        &index.to_string_lossy(),
+        "--out",
+        &runs.to_string_lossy(),
+    ]);
+    index
+}
+
+/// A hit's segment, slot and records.
+type Placed = (u16, u32, Vec<(String, u32)>);
+
+fn texts(range: std::ops::Range<usize>) -> Vec<usize> {
+    range.collect()
+}
+
+#[test]
+#[ignore = "needs Python with faiss-cpu 1.16.1; set OTZARIA_IVF_PYTHON"]
+fn a_base_and_a_delta_indexed_by_the_release_tools_answer_as_the_scan() {
+    let Ok(python) = std::env::var("OTZARIA_IVF_PYTHON") else {
+        return;
+    };
+    let build = Build::new("ivf-delta-cli");
+    let (work, warehouse) = (&build.work, &build.warehouse);
+    let (a, b, c) = (texts(0..700), texts(700..1_400), texts(1_400..2_000));
+    let mut b_with_shared = b.clone();
+    b_with_shared.push(5);
+    let plan1 = build.step(
+        1,
+        &[
+            ("otzaria/a.txt", &a),
+            ("otzaria/b.txt", &b_with_shared),
+            ("otzaria/c.txt", &c),
+        ],
+        None,
+    );
+    let rotation = work.path("rotation.bin");
+    ok(&[
+        "fit-rotation",
+        "--warehouse",
+        warehouse,
+        "--head",
+        "40",
+        "--tail",
+        "24",
+        "--sample",
+        "2000",
+        "--out",
+        &rotation,
+    ]);
+    let base = work.path("base-v1");
+    ok(&[
+        "assemble",
+        "--kind",
+        "base",
+        "--plan",
+        &plan1,
+        "--warehouse",
+        warehouse,
+        "--codec",
+        "rot192-i8i4",
+        "--rotation",
+        &rotation,
+        "--out",
+        &base,
+        "--created-at",
+        AT,
+    ]);
+    // v2: 50 lines of a gone, 200 new in a; a new book of 200 new lines and 50 of c's.
+    let a2: Vec<usize> = texts(0..650).into_iter().chain(5_000..5_200).collect();
+    let d: Vec<usize> = texts(5_200..5_400)
+        .into_iter()
+        .chain(1_400..1_450)
+        .collect();
+    let plan2 = build.step(
+        2,
+        &[
+            ("otzaria/a.txt", &a2),
+            ("otzaria/b.txt", &b_with_shared),
+            ("otzaria/c.txt", &c),
+            ("otzaria/d.txt", &d),
+        ],
+        Some(&base),
+    );
+    let delta = work.path("delta-v2");
+    let text = ok(&[
+        "assemble",
+        "--kind",
+        "delta",
+        "--plan",
+        &plan2,
+        "--warehouse",
+        warehouse,
+        "--previous",
+        &base,
+        "--keep-epoch",
+        "--out",
+        &delta,
+        "--created-at",
+        AT,
+    ]);
+    assert!(
+        text.contains("400 slot(s), 0 extra(s), 50 foreign, 50 tombstone(s)"),
+        "{text}"
+    );
+
+    let set_dir = work.0.join("vectors");
+    install(&set_dir, &base);
+    install(&set_dir, &delta);
+    let (base_segment, delta_segment) = {
+        let set = SegmentSet::open(&set_dir).unwrap();
+        assert_eq!(set.codec().name(), "rot192-i8i4");
+        (
+            set.segments()[0].path().to_path_buf(),
+            set.segments()[1].path().to_path_buf(),
+        )
+    };
+    let base_index = sidecars(&python, &base_segment, warehouse, None);
+    sidecars(&python, &delta_segment, warehouse, Some(&base_index));
+    let delta_meta: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(delta_segment.with_extension("ivf.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(delta_meta["training"]["trained"], false);
+    assert_eq!(delta_meta["training"]["base_segment"]["kind"], "base");
+
+    let mut set = SegmentSet::open(&set_dir).unwrap();
+    assert_eq!(set.ivf_segments(), 2);
+    let live = set.info().slots_live as usize;
+    assert_eq!(live, 2_000 - 50 + 400);
+    let cancel = CancellationToken::new();
+    let both = |set: &mut SegmentSet, query: &[f32], books: Option<&BookSet>, top_k| {
+        let request = ScanRequest {
+            top_k,
+            books,
+            threads: 2,
+            window_penalty: 0.04,
+        };
+        set.set_use_ivf(false);
+        let exact = set.scan(query, &request, &cancel).unwrap();
+        set.set_use_ivf(true);
+        let via_ivf = set.scan(query, &request, &cancel).unwrap();
+        (exact, via_ivf)
+    };
+    let placed = |hits: &[VectorHit]| -> BTreeMap<ChunkKey, Placed> {
+        hits.iter()
+            .map(|hit| {
+                let records = hit
+                    .records
+                    .iter()
+                    .map(|r| (r.book.to_string(), r.hint))
+                    .collect();
+                (hit.key, (hit.seg, hit.slot, records))
+            })
+            .collect()
+    };
+    let (mut shared, mut total) = (0, 0);
+    for seed in 0..8u8 {
+        let query = unit_vector(&[seed + 1; 8]);
+        let (exact, via_ivf) = both(&mut set, &query, None, live + 5);
+        assert_eq!((exact.len(), via_ivf.len()), (live, live));
+        assert_eq!(placed(&exact), placed(&via_ivf));
+        let scores: BTreeMap<_, _> = exact.iter().map(|h| (h.key, h.score)).collect();
+        for hit in &via_ivf {
+            assert!(set.is_live(hit.seg, hit.slot));
+            // Two quantizations of one vector: the segment's codes, the index's SQ8.
+            assert!((scores[&hit.key] - hit.score).abs() < 0.05);
+        }
+        let (exact, via_ivf) = both(&mut set, &query, None, 20);
+        let wanted: BTreeSet<_> = exact.iter().map(|h| h.key).collect();
+        shared += via_ivf.iter().filter(|h| wanted.contains(&h.key)).count();
+        total += 20;
+        for books in [
+            ["otzaria/a.txt"].as_slice(),
+            &["otzaria/d.txt"],
+            &["otzaria/b.txt", "otzaria/c.txt"],
+        ] {
+            let filter: BookSet = books.iter().map(|b| b.to_string()).collect();
+            let (all, _) = both(&mut set, &query, Some(&filter), live);
+            let (exact, via_ivf) = both(&mut set, &query, Some(&filter), all.len());
+            assert_eq!(placed(&exact), placed(&via_ivf), "{books:?}");
+            let (exact, via_ivf) = both(&mut set, &query, Some(&filter), 30);
+            assert_eq!((exact.len(), via_ivf.len()), (30, 30));
+        }
+    }
+    assert!(shared * 10 >= total * 8, "{shared} of {total}");
+}
