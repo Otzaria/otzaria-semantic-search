@@ -484,7 +484,10 @@ otzaria-semantic-search/
   - `layout` — קובץ ה-FAISS נקרא במקומו (`IwSq` של 8 או 4 ביט, `IwPQ`): רשימות, centroids,
     טווחי SQ או codebooks של PQ, ראש הקובץ (`fingerprint`), ציון ופענוח של קוד; `CodeKind` —
     האם הקודים מדרגים לבדם (`scores_alone`) וכמה מועמדים לבקש (`candidates`).
-  - `runs` — `<id>.ivf.runs` גרסה 2: ה-runs של כל ספר ברשימות, והרשימה של כל slot.
+  - `runs` — `<id>.ivf.runs` גרסה 2: ה-runs של כל ספר ברשימות, והרשימה של כל slot. `open`
+    קורא את ה-header ואת תחילות הספרים; `verify` — ה-CRC, כל run וכל רשימה (בהתקנה,
+    ב-`ivf-runs`, ב-strip, בדחיסה וב-scrub). קוראים מדלגים על run מחוץ לרשימה שלו
+    (`Run::inside`).
   - `vectors` — `IvfVectors`: slot בודד נמצא (רשימה + חיפוש בינארי ב-ids), מדורג ומפוענח;
     `index_query` הוא המקום היחיד שבו שאילתה הופכת לשאילתת האינדקס (`R·q` תחת סיבוב,
     `<id>.ivf.rot`), ו-`decode` מחזיר ב-`Rᵀ`.
@@ -508,7 +511,8 @@ otzaria-semantic-search/
     העברה, delta שנפתר במעבר אחד על המפתחות הישנים, דור חדש, החלפת מצביעים, אשפה.
     `ApplyReport` מדווח, ו-`already_applied` הוא delta שהסט כבר בלע.
   - `compact` — `CompactionPolicy` מחליטה, `LiveKeySource` מעגן מחדש; `CompactionReport`.
-  - `info(dir)` ו-`scrub(dir)` — בלי מודל: מה מותקן, וקריאת כל block.
+  - `info(dir)` ו-`scrub(dir)` — בלי מודל: מה מותקן, וקריאת כל block וכל טבלת runs; טבלה
+    פגומה מונחת בצד (`<id>.ivf.runs.corrupt`).
   - `retire_previous(dir)` — מוותר על `PREVIOUS` אחרי שהדור של `CURRENT` נפתח, ואוסף את מה
     שרק הוא שמר; `RetireReport`.
   - `ReleaseManifest` — ה-manifest שמתפרסם לצד segment, ו-`package()` — החבילה שהוא מתאר.
