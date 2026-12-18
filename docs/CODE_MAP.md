@@ -458,7 +458,10 @@ otzaria-semantic-search/
     חסום. `segment_id` של שחרור דטרמיניסטי ונשאר כפי שפורסם; ל-segment שנדחס על המכשיר
     המזהה הוא digest של כל מה שהוא מחזיק (§3.6 של החוזה), ולכן שתי דחיסות שונות — שני שמות.
   - `reader` — `Segment::open` ממפה (memmap2), בודק את ה-header, את ה-CRC של כל section
-    קטן ואת העקביות המבנית; `verify_blocks` קורא כל block. segment בלי וקטורים
+    קטן ואת העקביות המבנית, בלי לקרוא את הטבלאות הגדולות; `verify_blocks` קורא כל block
+    ובודק כל שורת OCCURRENCES (בהתקנה, ב-scrub ולפני דחיסה). OCCURRENCES נקרא לפי מפתח,
+    ולכן מסומן לקריאה אקראית; החיפוש המסונן הראשון קורא אותו כולו ב-thread רקע
+    (`want_occurrences`), ו-`prefetch_slots` מבקש מראש את העמודים של מועמדי חיפוש IVF. segment בלי וקטורים
     (`has_vectors` false, `ivf_binding`) — §3.7 של החוזה; `strip_vectors` ו-
     `vectorless_segment_id` ב-`writer` כותבים אותו.
   - `kernel` — מכפלה סקלרית בשלמים, מול קודים של 8 ושל 4 ביטים: scalar, AVX2 ו-NEON, זהות
