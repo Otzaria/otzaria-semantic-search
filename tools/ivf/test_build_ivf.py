@@ -386,6 +386,43 @@ def test_a_delta_refuses_a_base_of_another_nlist_or_width(tmp_path):
                              "--out-dir", str(tmp_path / "d")]))
 
 
+def test_a_delta_names_its_base_and_refuses_another_model_s(tmp_path, capsys):
+    wh, seg, _, shas, _ = build_from_warehouse(tmp_path)
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--out-dir", tmp_path / "base") == 0
+    base_path = tmp_path / "base/seg.ivf.faiss"
+    base_meta = json.loads((tmp_path / "base/seg.ivf.json").read_text())
+    delta = segment_over(tmp_path, shas, np.arange(3990, 4000), 16, name="delta.oxv", flags=ivf.FLAG_DELTA)
+    assert run("--segment", delta, "--warehouse", wh, "--base-index", base_path,
+               "--out-dir", tmp_path / "delta") == 0
+    meta = json.loads((tmp_path / "delta/delta.ivf.json").read_text())
+    assert meta["training"]["base_segment"] == {
+        "segment_id": base_meta["segment"]["segment_id"], "kind": "base",
+        "to_library_version": base_meta["segment"]["to_library_version"]}
+    # Built for another model's segment: refused.
+    other = dict(base_meta, segment=dict(base_meta["segment"], identity_digest="ab" * 32))
+    (tmp_path / "base/seg.ivf.json").write_text(json.dumps(other))
+    with pytest.raises(ivf.BuildError, match="identity"):
+        ivf.build(ivf.parse(["--segment", str(delta), "--warehouse", str(wh), "--base-index", str(base_path),
+                             "--out-dir", str(tmp_path / "d")]))
+    # No metadata to check: built, with a warning.
+    (tmp_path / "base/seg.ivf.json").unlink()
+    capsys.readouterr()
+    assert run("--segment", delta, "--warehouse", wh, "--base-index", base_path,
+               "--out-dir", tmp_path / "d2") == 0
+    assert "is not checked" in capsys.readouterr().err
+    assert json.loads((tmp_path / "d2/delta.ivf.json").read_text())["training"]["base_segment"] is None
+
+
+def test_a_delta_without_a_base_index_trains_alone_and_warns(tmp_path, capsys):
+    wh, _, _, shas, _ = build_from_warehouse(tmp_path)
+    delta = segment_over(tmp_path, shas, np.arange(3000, 3600), 16, name="delta.oxv", flags=ivf.FLAG_DELTA)
+    capsys.readouterr()
+    assert run("--segment", delta, "--warehouse", wh, "--out-dir", tmp_path / "delta") == 0
+    assert "trains on its own vectors" in capsys.readouterr().err
+    meta = json.loads((tmp_path / "delta/delta.ivf.json").read_text())
+    assert meta["training"]["trained"] is not False and meta["nlist"] == ivf.default_nlist(600)
+
+
 def test_a_rotated_build_keeps_inner_products_and_stores_its_rotation(tmp_path):
     wh, seg, x, _, _ = build_from_warehouse(tmp_path)
     out = tmp_path / "out"
