@@ -67,8 +67,15 @@ pub(crate) const FLAG_DELTA: u32 = 1 << 1;
 pub(crate) const FLAG_COMPACTED: u32 = 1 << 2;
 pub(crate) const FLAG_HAS_FOREIGN: u32 = 1 << 3;
 pub(crate) const FLAG_HAS_TOMBSTONES: u32 = 1 << 4;
-const KNOWN_FLAGS: u32 =
-    FLAG_BASE | FLAG_DELTA | FLAG_COMPACTED | FLAG_HAS_FOREIGN | FLAG_HAS_TOMBSTONES;
+/// The segment has no VECTORS and no VECTOR_SCALES: its vectors are the codes of the IVF
+/// index its [`SectionKind::IvfBinding`] names. A build that predates the flag refuses it.
+pub(crate) const FLAG_VECTORLESS: u32 = 1 << 5;
+const KNOWN_FLAGS: u32 = FLAG_BASE
+    | FLAG_DELTA
+    | FLAG_COMPACTED
+    | FLAG_HAS_FOREIGN
+    | FLAG_HAS_TOMBSTONES
+    | FLAG_VECTORLESS;
 
 // Directory entry flags.
 /// A reader that does not know the section's kind must refuse the file.
@@ -116,6 +123,8 @@ pub(crate) enum SectionKind {
     Tier0Pq,
     /// One CRC-32 per block of every block-summed section, in directory order.
     BlockCrcs,
+    /// One [`IvfBinding`]: the IVF index a vectorless segment's vectors are in.
+    IvfBinding,
 }
 
 impl SectionKind {
@@ -138,6 +147,7 @@ impl SectionKind {
             Self::Tier0Sign => 0x0030,
             Self::Tier0Pq => 0x0031,
             Self::BlockCrcs => 0x007F,
+            Self::IvfBinding => 0x0015,
         }
     }
 
@@ -160,6 +170,7 @@ impl SectionKind {
             0x0030 => Self::Tier0Sign,
             0x0031 => Self::Tier0Pq,
             0x007F => Self::BlockCrcs,
+            0x0015 => Self::IvfBinding,
             _ => return None,
         })
     }
@@ -177,6 +188,7 @@ impl SectionKind {
             Self::Occurrences => Some(occurrence_len(version) as u32),
             Self::Extras => Some(EXTRA_LEN as u32),
             Self::Foreign => Some(foreign_len(version) as u32),
+            Self::IvfBinding => Some(IVF_BINDING_LEN as u32),
             Self::BookNames
             | Self::CodecParams
             | Self::Vectors
@@ -204,6 +216,7 @@ impl SectionKind {
             Self::Tier0Sign => "TIER0_SIGN",
             Self::Tier0Pq => "TIER0_PQ",
             Self::BlockCrcs => "BLOCK_CRCS",
+            Self::IvfBinding => "IVF_BINDING",
         }
     }
 }
@@ -492,6 +505,50 @@ impl BookEntry {
     }
 }
 
+pub(crate) const IVF_BINDING_LEN: usize = 64;
+
+/// The IVF index whose codes are a vectorless segment's vectors: the segment it was
+/// stripped from, and enough of the index file to know it is that one.
+///
+/// ```text
+///  0  [u8; 16] source_segment_id   the full segment's id
+/// 16  u64 index_len                the index file's length
+/// 24  [u8; 32] index_sha256        SHA-256 of the whole index file
+/// 56  u32 index_head_crc32         CRC-32 of the file before its first list: header,
+///                                  centroids, quantizer ranges and list sizes
+/// 60  u32 nlist
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IvfBinding {
+    pub source_segment_id: [u8; 16],
+    pub index_len: u64,
+    pub index_sha256: [u8; 32],
+    pub index_head_crc32: u32,
+    pub nlist: u32,
+}
+
+impl IvfBinding {
+    pub(crate) fn encode(&self) -> [u8; IVF_BINDING_LEN] {
+        let mut out = [0u8; IVF_BINDING_LEN];
+        out[0..16].copy_from_slice(&self.source_segment_id);
+        out[16..24].copy_from_slice(&self.index_len.to_le_bytes());
+        out[24..56].copy_from_slice(&self.index_sha256);
+        out[56..60].copy_from_slice(&self.index_head_crc32.to_le_bytes());
+        out[60..64].copy_from_slice(&self.nlist.to_le_bytes());
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Self {
+        Self {
+            source_segment_id: bytes[0..16].try_into().expect("16 bytes"),
+            index_len: le_u64(bytes, 16),
+            index_sha256: bytes[24..56].try_into().expect("32 bytes"),
+            index_head_crc32: le_u32(bytes, 56),
+            nlist: le_u32(bytes, 60),
+        }
+    }
+}
+
 pub(crate) fn le_u16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(bytes[at..at + 2].try_into().expect("two bytes"))
 }
@@ -610,6 +667,7 @@ mod tests {
             SectionKind::Tier0Sign,
             SectionKind::Tier0Pq,
             SectionKind::BlockCrcs,
+            SectionKind::IvfBinding,
         ] {
             assert_eq!(SectionKind::from_code(kind.code()), Some(kind));
         }
@@ -634,5 +692,14 @@ mod tests {
         entry.encode(&mut bytes);
         assert_eq!(bytes.len(), BOOK_ENTRY_LEN);
         assert_eq!(BookEntry::decode(&bytes), entry);
+
+        let binding = IvfBinding {
+            source_segment_id: [1; 16],
+            index_len: 2,
+            index_sha256: [3; 32],
+            index_head_crc32: 4,
+            nlist: 5,
+        };
+        assert_eq!(IvfBinding::decode(&binding.encode()), binding);
     }
 }

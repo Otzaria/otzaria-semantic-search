@@ -1042,3 +1042,222 @@ fn an_alias_row_exists_in_format_3_only() {
     std::fs::write(&path, &bytes).unwrap();
     assert!(corrupted(Segment::open(&path)).contains("unknown role"));
 }
+
+fn binding() -> super::format::IvfBinding {
+    super::format::IvfBinding {
+        source_segment_id: [0; 16],
+        index_len: 123_456,
+        index_sha256: [7; 32],
+        index_head_crc32: 0xC0FF_EE00,
+        nlist: 4,
+    }
+}
+
+/// A delta of every kind of record in `f32`, and a rotated base with scales and windows.
+fn strippable(dir: &TempDir) -> Vec<std::path::PathBuf> {
+    let mut random = Random(21);
+    let delta = dir.join("delta.oxv");
+    write_segment(
+        &delta,
+        spec(PackageKind::Delta, 29, 30),
+        Codec::f32(DIM).unwrap(),
+        &delta_books(&mut random),
+        &[key(200), key(201)],
+    );
+    let mut books = random_books(&mut random, 3, 40, DIM, 0);
+    books[1].windows = (0..40).map(|i| (i % 3) as u8).collect();
+    books[2].extras = vec![(90, 3), (91, 45)];
+    let vectors: Vec<&[f32]> = books
+        .iter()
+        .flat_map(|book| book.primary.iter().map(|(_, _, v)| v.as_slice()))
+        .collect();
+    let base = dir.join("base.oxv");
+    write_segment(
+        &base,
+        spec(PackageKind::Base, 0, 30),
+        Codec::fit_rot_i8i4(&vectors, 8, 6).unwrap(),
+        &books,
+        &[],
+    );
+    vec![delta, base]
+}
+
+/// Stripped, a segment keeps every section but VECTORS and VECTOR_SCALES byte for byte,
+/// names its index, verifies, and is installed under an id of its own, the same each time.
+#[test]
+fn a_stripped_segment_holds_every_record_but_the_vectors() {
+    use super::format::FLAG_VECTORLESS;
+    use super::writer::{strip_vectors, vectorless_segment_id};
+    let dir = TempDir::new("stripped");
+    for path in strippable(&dir) {
+        let full = open(&path);
+        let out = path.with_extension("vectorless.oxv");
+        let written = strip_vectors(&full, binding(), &out).unwrap();
+        let stripped = open(&out);
+
+        assert!(full.has_vectors() && !stripped.has_vectors());
+        assert!(stripped.vector_bytes().is_empty() && stripped.vector_scale_bytes().is_none());
+        let expected = super::format::IvfBinding {
+            source_segment_id: full.segment_id(),
+            ..binding()
+        };
+        assert_eq!(stripped.ivf_binding(), Some(&expected));
+        assert_eq!(
+            stripped.segment_id(),
+            vectorless_segment_id(&full.segment_id(), &binding().index_sha256)
+        );
+        assert_ne!(stripped.segment_id(), full.segment_id());
+        assert_eq!(written.segment_id, stripped.segment_id());
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(written.size, bytes.len() as u64);
+        assert_eq!(written.sha256, <[u8; 32]>::from(Sha256::digest(&bytes)));
+        assert_eq!(written.counts, full.counts());
+        stripped
+            .verify_blocks(&CancellationToken::new(), |_| {})
+            .unwrap();
+
+        let header = segment_header(&out);
+        assert_ne!(header.flags & FLAG_VECTORLESS, 0);
+        assert!(header.sections.iter().all(|entry| {
+            entry.kind != SectionKind::Vectors.code()
+                && entry.kind != SectionKind::VectorScales.code()
+        }));
+        let source = segment_header(&path);
+        for entry in &source.sections {
+            let kept = header.sections.iter().find(|kept| kept.kind == entry.kind);
+            match SectionKind::from_code(entry.kind).unwrap() {
+                SectionKind::Vectors | SectionKind::VectorScales => assert!(kept.is_none()),
+                SectionKind::BlockCrcs => {}
+                _ => {
+                    let kept = kept.unwrap();
+                    let original = std::fs::read(&path).unwrap();
+                    let range = |e: &DirectoryEntry, b: &[u8]| {
+                        b[e.offset as usize..(e.offset + e.length) as usize].to_vec()
+                    };
+                    assert_eq!(range(kept, &bytes), range(entry, &original));
+                    assert_eq!(
+                        (kept.flags, kept.elem_count),
+                        (entry.flags, entry.elem_count)
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            (stripped.kind(), stripped.codec(), stripped.format_version()),
+            (full.kind(), full.codec(), full.format_version())
+        );
+        assert_eq!(
+            (stripped.identity_digest(), stripped.library_release_tag()),
+            (full.identity_digest(), full.library_release_tag())
+        );
+        for slot in 0..full.slot_count() {
+            assert_eq!(stripped.key(slot), full.key(slot));
+            assert_eq!(stripped.hint(slot), full.hint(slot));
+            assert_eq!(stripped.slot_window(slot), full.slot_window(slot));
+        }
+        assert_eq!(
+            stripped.occurrences().collect::<Vec<_>>(),
+            full.occurrences().collect::<Vec<_>>()
+        );
+
+        let again = path.with_extension("again.oxv");
+        strip_vectors(&full, binding(), &again).unwrap();
+        assert_eq!(
+            std::fs::read(&again).unwrap(),
+            bytes,
+            "stripping is deterministic"
+        );
+    }
+}
+
+/// Only a segment that holds its vectors, in a codec whose ranks are cosines, is stripped.
+#[test]
+fn only_a_full_segment_of_a_cosine_codec_is_stripped() {
+    use super::writer::strip_vectors;
+    let dir = TempDir::new("strip_refused");
+    let int8 = dir.join("int8.oxv");
+    write_segment(
+        &int8,
+        spec(PackageKind::Base, 0, 30),
+        Codec::i8_sym_vec(DIM).unwrap(),
+        &random_books(&mut Random(3), 2, 5, DIM, 0),
+        &[],
+    );
+    let error = strip_vectors(&open(&int8), binding(), &dir.join("x.oxv")).unwrap_err();
+    assert!(error.to_string().contains("i8-sym-vec"), "{error}");
+    assert!(!dir.join("x.oxv").exists());
+
+    let full = strippable(&dir).remove(0);
+    let stripped = dir.join("stripped.oxv");
+    strip_vectors(&open(&full), binding(), &stripped).unwrap();
+    let error = strip_vectors(&open(&stripped), binding(), &dir.join("y.oxv")).unwrap_err();
+    assert!(error.to_string().contains("vectorless already"), "{error}");
+    let error = strip_vectors(&open(&full), binding(), &stripped).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+}
+
+/// A vectorless segment is refused by a build that predates it, and by this one wherever
+/// it contradicts itself: without its flag it is a segment with no VECTORS, and a binding
+/// is the vectorless segment's alone.
+#[test]
+fn a_vectorless_segment_is_refused_where_it_contradicts_itself() {
+    use super::format::{FLAG_VECTORLESS, IVF_BINDING_LEN};
+    use super::writer::strip_vectors;
+    let dir = TempDir::new("vectorless_refused");
+    let full = strippable(&dir).remove(0);
+    let path = dir.join("stripped.oxv");
+    strip_vectors(&open(&full), binding(), &path).unwrap();
+    let pristine = std::fs::read(&path).unwrap();
+    let header = segment_header(&path);
+
+    // What the build before it knew: flags 0..=4 and no section 0x0015. It reads the flags
+    // first, and refuses the file there.
+    const KNOWN_BEFORE: u32 = 0x1F;
+    assert_ne!(header.flags & !KNOWN_BEFORE, 0);
+    let binding_entry = section(&header, SectionKind::IvfBinding);
+    assert!(binding_entry.flags & SECTION_CRITICAL != 0);
+
+    let mut unflagged = header.clone();
+    unflagged.flags &= !FLAG_VECTORLESS;
+    rewrite_header(&path, &unflagged);
+    let reason = corrupted(Segment::open(&path));
+    assert!(reason.contains("no VECTORS"), "{reason}");
+
+    std::fs::write(&path, &pristine).unwrap();
+    let mut ancillary = header.clone();
+    ancillary
+        .sections
+        .iter_mut()
+        .find(|entry| entry.kind == SectionKind::IvfBinding.code())
+        .unwrap()
+        .flags = 0;
+    rewrite_header(&path, &ancillary);
+    let reason = corrupted(Segment::open(&path));
+    assert!(reason.contains("IVF_BINDING must be critical"), "{reason}");
+
+    std::fs::write(&path, &pristine).unwrap();
+    flip(&path, binding_entry.offset + 3);
+    let reason = corrupted(Segment::open(&path));
+    assert!(reason.contains("IVF_BINDING hashes"), "{reason}");
+
+    // A segment with its vectors and a binding besides.
+    let mut with_binding = open(&full).header().clone();
+    let mut bytes = std::fs::read(&full).unwrap();
+    let offset = bytes.len().div_ceil(64) * 64;
+    bytes.resize(offset, 0);
+    let content = binding().encode();
+    bytes.extend_from_slice(&content);
+    with_binding.sections.push(DirectoryEntry {
+        kind: SectionKind::IvfBinding.code(),
+        flags: SECTION_CRITICAL,
+        elem_size: IVF_BINDING_LEN as u32,
+        offset: offset as u64,
+        length: IVF_BINDING_LEN as u64,
+        elem_count: 1,
+        crc32: crc32fast::hash(&content),
+    });
+    bytes[..HEADER_LEN].copy_from_slice(&with_binding.encode());
+    std::fs::write(&path, bytes).unwrap();
+    let reason = corrupted(Segment::open(&path));
+    assert!(reason.contains("IVF_BINDING besides"), "{reason}");
+}

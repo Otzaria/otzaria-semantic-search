@@ -941,29 +941,35 @@ impl VectorSink {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&self.header.encode())?;
         file.sync_all()?;
-
-        file.seek(SeekFrom::Start(0))?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; 1 << 20];
-        let mut size = 0u64;
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-            size += read as u64;
-        }
+        let (size, sha256) = digest_from_start(&mut file)?;
         Ok(WrittenSegment {
             path: self.path,
             size,
-            sha256: hasher.finalize().into(),
+            sha256,
             segment_id: self.header.segment_id,
             spec: self.spec,
             counts: self.counts,
             clipped_components: self.clipped,
         })
     }
+}
+
+/// The file's length and SHA-256, read back from its start: the bytes on disk, not the
+/// ones meant.
+fn digest_from_start(file: &mut File) -> io::Result<(u64, [u8; 32])> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((size, hasher.finalize().into()))
 }
 
 /// The id a release — a base or a delta — is installed under: SHA-256 over
@@ -1017,6 +1023,208 @@ pub(crate) fn compacted_segment_id(header: &Header, section_sha256: &[[u8; 32]])
     }
     let digest = hasher.finalize();
     digest[..16].try_into().expect("16 bytes")
+}
+
+/// The id a vectorless segment is installed under: the first 16 bytes of SHA-256 over
+/// `"oxv-vectorless-segment-id\n"`, the full segment's id and the SHA-256 of the index file
+/// that holds its vectors. Deterministic, and another index of the same segment — another
+/// training, another range — is another vectorless segment.
+pub fn vectorless_segment_id(source_segment_id: &[u8; 16], index_sha256: &[u8; 32]) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oxv-vectorless-segment-id\n");
+    hasher.update(source_segment_id);
+    hasher.update(index_sha256);
+    let digest = hasher.finalize();
+    digest[..16].try_into().expect("16 bytes")
+}
+
+/// Write `source` again at `path`, which must not exist, without its vectors: every section
+/// but VECTORS and VECTOR_SCALES, byte for byte, an IVF_BINDING naming the index that
+/// holds them, the block CRCs of what is left, the vectorless flag and the id
+/// [`vectorless_segment_id`] gives. `binding.source_segment_id` is set to `source`'s. A
+/// file it fails to finish is removed.
+///
+/// The block-summed sections copied are checked against `source`'s block CRCs as they are
+/// read, so damage in them is refused rather than checksummed afresh.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidInput`] for a source already vectorless, a codec whose ranks are
+/// not cosines (see [`Codec::ranks_are_cosines`]) or a block that does not match its CRC;
+/// any I/O error writing.
+pub fn strip_vectors(
+    source: &super::reader::Segment,
+    mut binding: super::format::IvfBinding,
+    path: &Path,
+) -> io::Result<WrittenSegment> {
+    use super::format::{FLAG_VECTORLESS, IVF_BINDING_LEN};
+    if !source.has_vectors() {
+        return Err(invalid(format!(
+            "{} is vectorless already",
+            source.path().display()
+        )));
+    }
+    if !source.codec().ranks_are_cosines() {
+        return Err(invalid(format!(
+            "codec {} ranks by its own integer scale, which an IVF index's cosines do not \
+             compare with",
+            source.codec().name()
+        )));
+    }
+    binding.source_segment_id = source.segment_id();
+    let bytes = source.file_bytes();
+    let header = source.header();
+    let section_bytes = |entry: &DirectoryEntry| {
+        &bytes[entry.offset as usize..(entry.offset + entry.length) as usize]
+    };
+    let dropped = |entry: &DirectoryEntry| {
+        entry.kind == SectionKind::Vectors.code() || entry.kind == SectionKind::VectorScales.code()
+    };
+
+    // The source's block CRCs, section by section, to check what is copied.
+    let source_crcs: Vec<u32> = header
+        .sections
+        .iter()
+        .find(|entry| entry.kind == SectionKind::BlockCrcs.code())
+        .map(|entry| {
+            section_bytes(entry)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut next_crc = 0usize;
+    let mut block_crcs = Vec::new();
+    for entry in header
+        .sections
+        .iter()
+        .filter(|entry| entry.is_blocksummed())
+    {
+        let count = entry.block_count() as usize;
+        let declared = source_crcs
+            .get(next_crc..next_crc + count)
+            .ok_or_else(|| invalid("the source's block CRCs do not cover its sections"))?;
+        next_crc += count;
+        if dropped(entry) {
+            continue;
+        }
+        for (block, (data, expected)) in section_bytes(entry)
+            .chunks(BLOCK_SIZE)
+            .zip(declared)
+            .enumerate()
+        {
+            let actual = crc32fast::hash(data);
+            if actual != *expected {
+                return Err(invalid(format!(
+                    "block {block} of section {:#06x} of {} hashes to CRC {actual:08x}, and \
+                     the segment declares {expected:08x}",
+                    entry.kind,
+                    source.path().display()
+                )));
+            }
+            block_crcs.push(actual);
+        }
+    }
+    let crc_bytes: Vec<u8> = block_crcs
+        .iter()
+        .flat_map(|crc| crc.to_le_bytes())
+        .collect();
+    let binding_bytes: [u8; IVF_BINDING_LEN] = binding.encode();
+
+    // The directory: the source's order, the vectors left out, the binding before the
+    // block CRCs, every section packed on a cache line.
+    let mut sections = Vec::with_capacity(header.sections.len());
+    let mut contents: Vec<&[u8]> = Vec::with_capacity(header.sections.len());
+    let mut offset = HEADER_LEN as u64;
+    let mut place = |entry: DirectoryEntry, data: &'_ [u8], sections: &mut Vec<DirectoryEntry>| {
+        offset = align_up(offset, SECTION_ALIGN);
+        sections.push(DirectoryEntry {
+            offset,
+            length: data.len() as u64,
+            ..entry
+        });
+        offset += data.len() as u64;
+    };
+    for entry in header.sections.iter().filter(|entry| !dropped(entry)) {
+        if entry.kind == SectionKind::BlockCrcs.code() {
+            let binding_entry = DirectoryEntry {
+                kind: SectionKind::IvfBinding.code(),
+                flags: SECTION_CRITICAL,
+                elem_size: IVF_BINDING_LEN as u32,
+                offset: 0,
+                length: 0,
+                elem_count: 1,
+                crc32: crc32fast::hash(&binding_bytes),
+            };
+            place(binding_entry, &binding_bytes, &mut sections);
+            contents.push(&binding_bytes);
+            place(
+                DirectoryEntry {
+                    elem_count: block_crcs.len() as u64,
+                    crc32: crc32fast::hash(&crc_bytes),
+                    ..*entry
+                },
+                &crc_bytes,
+                &mut sections,
+            );
+            contents.push(&crc_bytes);
+        } else {
+            place(*entry, section_bytes(entry), &mut sections);
+            contents.push(section_bytes(entry));
+        }
+    }
+    if !sections
+        .iter()
+        .any(|entry| entry.kind == SectionKind::IvfBinding.code())
+    {
+        return Err(invalid("the source has no BLOCK_CRCS section"));
+    }
+
+    let out_header = Header {
+        flags: header.flags | FLAG_VECTORLESS,
+        segment_id: vectorless_segment_id(&binding.source_segment_id, &binding.index_sha256),
+        sections,
+        ..header.clone()
+    };
+    let file = OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .open(path)?;
+    let written = (|| {
+        let mut out = Positioned {
+            file: BufWriter::with_capacity(4 << 20, file),
+            at: 0,
+        };
+        out.write_all(&out_header.encode())?;
+        for (entry, data) in out_header.sections.iter().zip(&contents) {
+            out.pad_to(entry.offset)?;
+            out.write_all(data)?;
+        }
+        let mut file = out.file.into_inner().map_err(|error| error.into_error())?;
+        file.sync_all()?;
+        digest_from_start(&mut file)
+    })();
+    let (size, sha256) = written.inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })?;
+    Ok(WrittenSegment {
+        path: path.to_path_buf(),
+        size,
+        sha256,
+        segment_id: out_header.segment_id,
+        spec: SegmentSpec {
+            kind: source.kind(),
+            identity_digest: source.identity_digest(),
+            from_library_version: source.from_library_version(),
+            to_library_version: source.to_library_version(),
+            library_release_tag: source.library_release_tag().to_string(),
+        },
+        counts: source.counts(),
+        clipped_components: 0,
+    })
 }
 
 /// A buffered writer that knows where it is, so padding to a section's offset is
