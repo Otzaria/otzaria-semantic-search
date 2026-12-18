@@ -35,7 +35,18 @@ fn fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
         &[],
     );
     let segment = Segment::open(&path).unwrap();
-    let vectors: Vec<f32> = (0..segment.slot_count())
+    let vectors = vectors_of(&segment);
+    let (index, runs) = sidecar_paths(&path);
+    write_test_index(&index, DIM, NLIST, &vectors);
+    let layout = IvfLayout::open(&index).unwrap();
+    build_runs(&layout, &segment).unwrap().write(&runs).unwrap();
+    let ivf = SegmentIvf::open_beside(&segment).unwrap().unwrap();
+    (segment, ivf)
+}
+
+/// Every vector of an `f32` segment, slot by slot.
+fn vectors_of(segment: &Segment) -> Vec<f32> {
+    (0..segment.slot_count())
         .flat_map(|slot| {
             segment
                 .vector(slot)
@@ -43,13 +54,7 @@ fn fixture(dir: &TempDir) -> (Segment, SegmentIvf) {
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
                 .collect::<Vec<_>>()
         })
-        .collect();
-    let (index, runs) = sidecar_paths(&path);
-    write_test_index(&index, DIM, NLIST, &vectors);
-    let layout = IvfLayout::open(&index).unwrap();
-    build_runs(&layout, &segment).unwrap().write(&runs).unwrap();
-    let ivf = SegmentIvf::open_beside(&segment).unwrap().unwrap();
-    (segment, ivf)
+        .collect()
 }
 
 /// The exact scan's hits and the IVF's, for one query.
@@ -66,11 +71,23 @@ fn both(
         deleted,
         links: &[],
     }];
+    compare(&views, &[Some(ivf)], query, books, top_k, false)
+}
+
+/// The exact scan's hits over `views` and those through `ivfs`, reranked or not.
+fn compare(
+    views: &[ScanSegment<'_>],
+    ivfs: &[Option<&SegmentIvf>],
+    query: &[f32],
+    books: Option<&BookSet>,
+    top_k: usize,
+    rerank: bool,
+) -> (Vec<VectorHit>, Vec<VectorHit>) {
     let set = ScanSet {
-        segments: &views,
+        segments: views,
         reverse_links: &[],
     };
-    let prepared = PreparedQuery::new(query, segment.codec()).unwrap();
+    let prepared = PreparedQuery::new(query, views[0].segment.codec()).unwrap();
     let request = ScanRequest {
         top_k,
         books,
@@ -85,13 +102,14 @@ fn both(
     let exact = scan_with_penalties(&set, &prepared, &request, &[], penalties, &cancel).unwrap();
     let via_ivf = scan_ivf(
         &set,
-        &[Some(ivf)],
+        ivfs,
         query,
         &prepared,
         &request,
         &[],
         penalties,
         &cancel,
+        rerank,
     )
     .unwrap();
     (exact, via_ivf)
@@ -213,4 +231,66 @@ fn a_segment_with_no_index_has_none_and_a_broken_one_is_refused() {
     assert!(SegmentIvf::open_beside(&segment).is_err());
     std::fs::remove_file(&index).unwrap();
     assert!(SegmentIvf::open_beside(&segment).unwrap().is_none());
+}
+
+/// How many of the exact top `k` the IVF returns over `queries` random queries, of all.
+fn shared_best(
+    views: &[ScanSegment<'_>],
+    ivfs: &[Option<&SegmentIvf>],
+    rerank: bool,
+    queries: usize,
+    k: usize,
+) -> (usize, usize) {
+    let mut random = Random(8);
+    let (mut shared, mut total) = (0, 0);
+    for _ in 0..queries {
+        let query = random.unit(DIM);
+        let (exact, via_ivf) = compare(views, ivfs, &query, None, k, rerank);
+        assert_eq!(via_ivf.len(), k);
+        if rerank {
+            let scores: BTreeMap<_, _> = exact.iter().map(|hit| (hit.key.0, hit.score)).collect();
+            for hit in via_ivf.iter().filter(|hit| scores.contains_key(&hit.key.0)) {
+                assert_eq!(hit.score, scores[&hit.key.0]);
+            }
+        }
+        shared += via_ivf
+            .iter()
+            .filter(|hit| exact.iter().any(|wanted| wanted.key == hit.key))
+            .count();
+        total += k;
+    }
+    (shared, total)
+}
+
+fn view<'a>(segment: &'a Segment) -> ScanSegment<'a> {
+    ScanSegment {
+        segment,
+        deleted: &[],
+        links: &[],
+    }
+}
+
+#[test]
+fn reranked_the_ivf_returns_the_scans_hits_and_scores() {
+    let dir = TempDir::new("ivf_segment_rerank");
+    let (segment, ivf) = fixture(&dir);
+    let views = [view(&segment)];
+    let few = books([1, 2, 3]);
+    let broad = books(0..21);
+    for (seed, filter) in [(5, None), (6, Some(&few)), (7, Some(&broad))] {
+        let query = Random(seed).unit(DIM);
+        let (exact, via_ivf) = compare(&views, &[Some(&ivf)], &query, filter, 30_000, true);
+        assert_eq!(exact, via_ivf);
+    }
+}
+
+#[test]
+fn reranked_best_hits_carry_the_scans_scores_and_agree_at_least_as_well() {
+    let dir = TempDir::new("ivf_segment_rerank_top");
+    let (segment, ivf) = fixture(&dir);
+    let views = [view(&segment)];
+    let (plain, total) = shared_best(&views, &[Some(&ivf)], false, 20, 10);
+    let (reranked, _) = shared_best(&views, &[Some(&ivf)], true, 20, 10);
+    assert!(reranked >= plain, "{reranked} vs {plain} of {total}");
+    assert!(reranked * 10 >= total * 9, "{reranked} of {total}");
 }
