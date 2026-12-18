@@ -51,6 +51,8 @@ pub struct SegmentBuilder {
     codec: Codec,
     /// The format written; the codec's default when not set.
     format_version: Option<u32>,
+    /// Written vectorless, naming the index that holds the vectors.
+    vectorless: Option<super::format::IvfBinding>,
     books: Vec<BookEntry>,
     book_hashes: Vec<u64>,
     has_book_hashes: bool,
@@ -88,6 +90,7 @@ impl SegmentBuilder {
             spec,
             codec,
             format_version: None,
+            vectorless: None,
             books: Vec::new(),
             book_hashes: Vec::new(),
             has_book_hashes: false,
@@ -313,6 +316,22 @@ impl SegmentBuilder {
         Ok(())
     }
 
+    /// Write the segment vectorless (`docs/ARTIFACT_CONTRACT.md` §3.7): no VECTORS, no
+    /// VECTOR_SCALES, and `binding` naming the index whose codes are its vectors. Its sink
+    /// takes no vector. For a compaction of vectorless segments, whose index is carried
+    /// over.
+    pub fn set_vectorless(&mut self, binding: super::format::IvfBinding) -> io::Result<()> {
+        if !self.codec.ranks_are_cosines() {
+            return Err(invalid(format!(
+                "codec {} ranks by its own integer scale, which an IVF index's cosines do not \
+                 compare with",
+                self.codec.name()
+            )));
+        }
+        self.vectorless = Some(binding);
+        Ok(())
+    }
+
     /// Slots assigned so far.
     pub fn slot_count(&self) -> u32 {
         self.keys.len() as u32
@@ -404,9 +423,16 @@ impl SegmentBuilder {
             .copied()
             .collect();
 
+        let vectorless = self.vectorless.map(|binding| binding.encode());
+        let has_vectors = vectorless.is_none();
+        let has_scales = self.codec.has_vector_scales() && has_vectors;
         let vector_bytes = self.codec.bytes_per_vector() as u64;
-        let vectors_len = u64::from(slot_count) * vector_bytes;
-        let scales_len = if self.codec.has_vector_scales() {
+        let vectors_len = if has_vectors {
+            u64::from(slot_count) * vector_bytes
+        } else {
+            0
+        };
+        let scales_len = if has_scales {
             u64::from(slot_count) * 4
         } else {
             0
@@ -533,17 +559,19 @@ impl SegmentBuilder {
                 u64::from(slot_count),
                 true,
             ),
-            (
+        ];
+        if has_vectors {
+            plan.push((
                 SectionKind::Vectors,
                 vector_bytes as u32,
                 vectors_len,
                 u64::from(slot_count),
                 true,
-            ),
-        ];
+            ));
+        }
         // A codec with a scale per vector keeps them apart from the codes, after them, so
         // the rows of VECTORS stay `dim` bytes and aligned.
-        if self.codec.has_vector_scales() {
+        if has_scales {
             plan.push((
                 SectionKind::VectorScales,
                 4,
@@ -577,6 +605,15 @@ impl SegmentBuilder {
                 book_hashes_len,
                 self.books.len() as u64,
                 true,
+            ));
+        }
+        if let Some(binding) = &vectorless {
+            plan.push((
+                SectionKind::IvfBinding,
+                binding.len() as u32,
+                binding.len() as u64,
+                1,
+                false,
             ));
         }
         let mut offset = HEADER_LEN as u64;
@@ -621,6 +658,9 @@ impl SegmentBuilder {
         }
         if has_tombstones {
             flags |= FLAG_HAS_TOMBSTONES;
+        }
+        if !has_vectors {
+            flags |= super::format::FLAG_VECTORLESS;
         }
         let header = Header {
             format_version,
@@ -690,9 +730,10 @@ impl SegmentBuilder {
         out.write_all(&hint_bytes)?;
         out.pad_to(header.sections[9].offset)?;
         out.write_all(&key_bytes)?;
-        out.pad_to(header.sections[10].offset)?;
+        if has_vectors {
+            out.pad_to(header.sections[10].offset)?;
+        }
 
-        let has_scales = self.codec.has_vector_scales();
         let counts = PackageCounts {
             books: header.book_count,
             slots: header.slot_count,
@@ -707,18 +748,23 @@ impl SegmentBuilder {
             spec: self.spec,
             codec: self.codec,
             counts,
-            expected: u64::from(slot_count),
+            expected: if has_vectors {
+                u64::from(slot_count)
+            } else {
+                0
+            },
             written: 0,
             block: crc32fast::Hasher::new(),
             in_block: 0,
             block_crcs,
-            vectors_sha256: compacted.then(Sha256::new),
+            vectors_sha256: (compacted && has_vectors).then(Sha256::new),
             section_sha256,
             scratch: Vec::new(),
             scales: has_scales.then(|| Vec::with_capacity(scales_len as usize)),
             windows: window_bytes,
             occurrences: occurrence_bytes,
             book_hashes: book_hash_bytes,
+            binding: vectorless,
             clipped: 0,
         })
     }
@@ -750,6 +796,8 @@ pub struct VectorSink {
     /// OCCURRENCES, at the format's key width.
     occurrences: Vec<u8>,
     book_hashes: Vec<u8>,
+    /// IVF_BINDING, for a vectorless segment.
+    binding: Option<[u8; super::format::IVF_BINDING_LEN]>,
     clipped: u64,
 }
 
@@ -912,6 +960,20 @@ impl VectorSink {
                 digests[entry] = Sha256::digest(&self.book_hashes).into();
             }
         }
+        if let Some(binding) = self.binding {
+            let entry = self
+                .header
+                .sections
+                .iter()
+                .position(|entry| entry.kind == SectionKind::IvfBinding.code())
+                .expect("a vectorless segment lays out its binding");
+            self.out.pad_to(self.header.sections[entry].offset)?;
+            self.out.write_all(&binding)?;
+            self.header.sections[entry].crc32 = crc32fast::hash(&binding);
+            if let Some(digests) = &mut self.section_sha256 {
+                digests[entry] = Sha256::digest(binding).into();
+            }
+        }
         let crc_bytes: Vec<u8> = self
             .block_crcs
             .iter()
@@ -923,11 +985,11 @@ impl VectorSink {
         }
         crc_entry.crc32 = crc32fast::hash(&crc_bytes);
         let crc_offset = crc_entry.offset;
-        if let (Some(mut digests), Some(vectors)) =
-            (self.section_sha256.take(), self.vectors_sha256.take())
-        {
+        if let Some(mut digests) = self.section_sha256.take() {
             digests[7] = Sha256::digest(&crc_bytes).into();
-            digests[10] = vectors.finalize().into();
+            if let Some(vectors) = self.vectors_sha256.take() {
+                digests[10] = vectors.finalize().into();
+            }
             self.header.segment_id = compacted_segment_id(&self.header, &digests);
         }
 

@@ -159,24 +159,31 @@ pub fn compact(
         });
     };
 
-    // Its vectors would be the index's 8-bit codes, encoded again: worse than either, in a
-    // segment as large as the full one, with no index to search it by — which only the
-    // build that made the index can make.
-    if let Some(segment) = set.segments().iter().find(|segment| !segment.has_vectors()) {
-        return Err(VectorStoreError::CommitFailed {
-            reason: format!(
-                "{} cannot be compacted: segment {} keeps its vectors in its IVF index, and a \
-                 set of such segments is compacted where its index is built",
-                dir.display(),
-                segment.path().display()
-            ),
-        }
-        .into());
-    }
+    // A set holding a vectorless segment compacts into a vectorless segment, its index
+    // carried over: each slot's 8-bit code copied as it is. Where the sources' indexes are
+    // not on one quantizer and rotation that cannot be done, and re-encoding those codes
+    // into a full segment would be worse than either, as large as the full one, with no
+    // index to search it by — so the compaction is refused.
+    let carried = match set.segments().iter().find(|segment| !segment.has_vectors()) {
+        None => None,
+        Some(vectorless) => Some(carry_sources(set.segments()).map_err(|reason| {
+            VectorStoreError::CommitFailed {
+                reason: format!(
+                    "{} cannot be compacted: segment {} keeps its vectors in its IVF index, and \
+                     the indexes cannot be carried over to the compacted segment: {reason}",
+                    dir.display(),
+                    vectorless.path().display()
+                ),
+            }
+        })?),
+    };
 
     let codec = set.codec().clone();
     let width = codec.bytes_per_vector() as u64 + if codec.has_vector_scales() { 4 } else { 0 };
-    let estimate = info.slots_live * (width + 20) + (64 << 10);
+    let index_width = carried
+        .as_ref()
+        .map_or(0, |carried| carried.layouts[0].dim() as u64 + 8);
+    let estimate = info.slots_live * (width + index_width + 20) + (64 << 10);
     let needed = (estimate as f64 * policy.min_free_space_factor) as u64;
     if let Some(available) = space::available(dir) {
         if available < needed {
@@ -400,15 +407,29 @@ pub fn compact(
         .into());
     }
 
-    // 4. The segment, vectors copied in the new slot order.
+    // 4. The segment, vectors copied in the new slot order — or, vectorless, its index
+    // written first from the sources' codes, and the segment naming it.
     let staging = dir.join(STAGING_DIR);
     fs::create_dir_all(&staging).map_err(io_error(format!("creating {}", staging.display())))?;
     let partial = staging.join("compacted.oxv.partial");
+    let carried_index = match &carried {
+        None => None,
+        Some(carried) => {
+            let (index, binding) = carried.write_index(&staging, segments, &order, true, cancel)?;
+            builder
+                .set_vectorless(binding.expect("asked for"))
+                .map_err(io_error("the vectorless segment".to_string()))?;
+            Some(index)
+        }
+    };
     let written = (|| {
         let mut sink = builder
             .write(&partial)
             .map_err(|error| full_or_io(error, &partial, needed, 0))?;
         for (index, (seg, slot)) in order.iter().enumerate() {
+            if carried_index.is_some() {
+                break;
+            }
             if index % 4096 == 0 && cancel.is_cancelled() {
                 return Err(SemanticSearchError::Cancelled);
             }
@@ -423,6 +444,9 @@ pub fn compact(
         Ok(written) => written,
         Err(error) => {
             let _ = retry::remove_file(&partial);
+            if let Some(index) = &carried_index {
+                let _ = fs::remove_file(index);
+            }
             return Err(error);
         }
     };
@@ -446,10 +470,10 @@ pub fn compact(
             let slot = (state >> 33) as usize % order.len();
             let (seg, source) = order[slot];
             let original = &segments[seg as usize];
-            if output.vector(slot as u32) != original.vector(source)
-                || output.vector_scale(slot as u32) != original.vector_scale(source)
-                || output.key(slot as u32) != original.key(source)
-            {
+            let vectors_differ = output.has_vectors()
+                && (output.vector(slot as u32) != original.vector(source)
+                    || output.vector_scale(slot as u32) != original.vector_scale(source));
+            if vectors_differ || output.key(slot as u32) != original.key(source) {
                 return Err(VectorStoreError::Corrupted {
                     reason: format!(
                         "slot {slot} of the compacted segment is not segment {seg}'s slot {source}"
@@ -479,7 +503,19 @@ pub fn compact(
             .map_err(io_error(format!("removing {}", partial.display())))?;
     }
     let segment = Segment::open(&target)?;
-    carry_ivf(dir, segments, &order, &segment, cancel);
+    match (&carried, &carried_index) {
+        (Some(carried), Some(index)) => {
+            carried
+                .place(index, &segment)
+                .map_err(|reason| VectorStoreError::CommitFailed {
+                    reason: format!(
+                        "{}: the compacted segment's index could not be placed: {reason}",
+                        dir.display()
+                    ),
+                })?
+        }
+        _ => carry_ivf(dir, segments, &order, &segment, cancel),
+    }
     let mut generation = NewGeneration::empty(&document.identity, &document.codec_params_sha256);
     generation.library_release_tag = document.library_release_tag.clone();
     generation.push(
@@ -528,6 +564,144 @@ pub fn compact(
     })
 }
 
+/// The sources' indexes, checked to be carried over: each beside its segment and bound to
+/// it, all on one quantizer — a base's and the deltas built on it — and one rotation.
+struct Carried {
+    layouts: Vec<crate::semantic::ivf::layout::IvfLayout>,
+    rotation: Option<Vec<u8>>,
+}
+
+fn carry_sources(sources: &[Segment]) -> Result<Carried, String> {
+    use crate::semantic::ivf::layout::IvfLayout;
+    use crate::semantic::ivf::runs::Runs;
+    use crate::semantic::ivf::{rotation_path, sidecar_paths};
+    let layouts = sources
+        .iter()
+        .map(|source| {
+            let (index, runs) = sidecar_paths(source.path());
+            if !index.exists() {
+                return Err(format!("{} has no IVF index", source.path().display()));
+            }
+            let layout = IvfLayout::open(&index).map_err(|error| error.to_string())?;
+            Runs::open(&runs, &layout, source).map_err(|error| error.to_string())?;
+            Ok(layout)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let first = &layouts[0];
+    let nlist = first.nlist();
+    if let Some(other) = layouts.iter().find(|layout| {
+        layout.dim() != first.dim()
+            || layout.nlist() != nlist
+            || layout.by_residual() != first.by_residual()
+            || layout.vmin() != first.vmin()
+            || layout.vdiff() != first.vdiff()
+            || (0..nlist).any(|list| layout.centroid_bytes(list) != first.centroid_bytes(list))
+    }) {
+        return Err(format!(
+            "{} and {} are not on one quantizer",
+            first.path().display(),
+            other.path().display()
+        ));
+    }
+    let rotations: Vec<Option<Vec<u8>>> = sources
+        .iter()
+        .map(|source| fs::read(rotation_path(source.path())).ok())
+        .collect();
+    if rotations.iter().any(|rotation| rotation != &rotations[0]) {
+        return Err("the sources' indexes are not under one rotation".to_string());
+    }
+    Ok(Carried {
+        layouts,
+        rotation: rotations.into_iter().next().flatten(),
+    })
+}
+
+impl Carried {
+    /// The index of the segment whose slot `n` is `order[n]`, at
+    /// `staging/compacted.ivf.faiss.partial`, and — `bind`, for a vectorless segment, at the
+    /// cost of reading it once more — the binding that segment names it by.
+    fn write_index(
+        &self,
+        staging: &Path,
+        sources: &[Segment],
+        order: &[(u16, u32)],
+        bind: bool,
+        cancel: &CancellationToken,
+    ) -> Result<
+        (
+            std::path::PathBuf,
+            Option<crate::semantic::oxv::format::IvfBinding>,
+        ),
+        SemanticSearchError,
+    > {
+        use crate::semantic::ivf::layout::IvfLayout;
+        use crate::semantic::ivf::merge::write_merged;
+        use crate::semantic::oxv::format::{IvfBinding, BINDING_ROTATED};
+        let index = staging.join("compacted.ivf.faiss.partial");
+        let result = (|| {
+            let layouts: Vec<&IvfLayout> = self.layouts.iter().collect();
+            let slots: Vec<u32> = sources.iter().map(Segment::slot_count).collect();
+            write_merged(&layouts, &slots, order, &index)?;
+            if !bind {
+                return Ok(None);
+            }
+            let layout = IvfLayout::open(&index)?;
+            let index_sha256 = sha256_file(&index, cancel)?;
+            Ok::<_, SemanticSearchError>(Some(IvfBinding {
+                source_segment_id: [0; 16],
+                index_len: layout.file_len(),
+                index_sha256,
+                index_fingerprint: layout.fingerprint(),
+                nlist: layout.nlist() as u32,
+                rotation_crc32: self.rotation.as_deref().map_or(0, crc32fast::hash),
+                flags: if self.rotation.is_some() {
+                    BINDING_ROTATED
+                } else {
+                    0
+                },
+            }))
+        })();
+        match result {
+            Ok(binding) => Ok((index, binding)),
+            Err(error) => {
+                let _ = fs::remove_file(&index);
+                Err(error)
+            }
+        }
+    }
+
+    /// `index`, its rotation and a runs table built for `target`, beside it — the index
+    /// last, so a reader that finds it finds the rest.
+    fn place(&self, index: &Path, target: &Segment) -> Result<(), String> {
+        use crate::semantic::ivf::layout::IvfLayout;
+        use crate::semantic::ivf::runs::{build_runs, Runs};
+        use crate::semantic::ivf::{rotation_path, sidecar_paths};
+        let (index_at, runs_at) = sidecar_paths(target.path());
+        let runs = index.with_extension("runs.partial");
+        let placed = (|| {
+            let layout = IvfLayout::open(index).map_err(|error| error.to_string())?;
+            build_runs(&layout, target)
+                .and_then(|table| table.write(&runs))
+                .map_err(|error| error.to_string())?;
+            Runs::open(&runs, &layout, target).map_err(|error| error.to_string())?;
+            if let Some(rotation) = &self.rotation {
+                files::write_atomically(&rotation_path(target.path()), rotation)
+                    .map_err(|error| error.to_string())?;
+            }
+            let place = |from: &Path, to: &Path| {
+                files::rename_into_place(from, to).map_err(|error| error.to_string())
+            };
+            place(&runs, &runs_at)?;
+            place(index, &index_at)
+        })();
+        if placed.is_err() {
+            let _ = fs::remove_file(index);
+            let _ = fs::remove_file(&runs);
+        }
+        placed
+    }
+}
+
 /// The compacted segment's IVF index, carried over from its sources' when each has one,
 /// bound to it, all on one quantizer — a base's and the deltas built on it: a slot's code is
 /// the same in any of them, so the new index takes each slot's code from its source, with no
@@ -541,35 +715,14 @@ fn carry_ivf(
     target: &Segment,
     cancel: &CancellationToken,
 ) {
-    use crate::semantic::ivf::layout::IvfLayout;
-    use crate::semantic::ivf::merge::write_merged;
-    use crate::semantic::ivf::runs::{build_runs, Runs};
-    let beside = |segment: &Segment, extension: &str| segment.path().with_extension(extension);
-    if sources
-        .iter()
-        .any(|source| !beside(source, "ivf.faiss").exists())
-    {
+    let beside = |segment: &Segment| crate::semantic::ivf::sidecar_paths(segment.path()).0;
+    if sources.iter().any(|source| !beside(source).exists()) {
         return;
     }
     let started = Instant::now();
-    let carried = (|| -> Result<u64, String> {
-        let layouts = sources
-            .iter()
-            .map(|source| {
-                let layout = IvfLayout::open(&beside(source, "ivf.faiss"))?;
-                Runs::open(&beside(source, "ivf.runs"), &layout, source)?;
-                Ok(layout)
-            })
-            .collect::<Result<Vec<_>, VectorStoreError>>()
-            .map_err(|error| error.to_string())?;
-        let rotations: Vec<Option<Vec<u8>>> = sources
-            .iter()
-            .map(|source| fs::read(beside(source, "ivf.rot")).ok())
-            .collect();
-        if rotations.iter().any(|rotation| rotation != &rotations[0]) {
-            return Err("the sources' indexes are not under one rotation".to_string());
-        }
-        let width = layouts[0].dim() as u64 + 8;
+    let carried = (|| -> Result<(), String> {
+        let carried = carry_sources(sources)?;
+        let width = carried.layouts[0].dim() as u64 + 8;
         let needed = order.len() as u64 * width + (64 << 20);
         if space::available(dir).is_some_and(|available| available < needed) {
             return Err(format!("{needed} bytes are not free"));
@@ -578,39 +731,16 @@ fn carry_ivf(
             return Err("cancelled".to_string());
         }
         let staging = dir.join(STAGING_DIR);
-        let index = staging.join("compacted.ivf.faiss.partial");
-        let runs = staging.join("compacted.ivf.runs.partial");
-        let result = (|| {
-            let layouts: Vec<&IvfLayout> = layouts.iter().collect();
-            let slots: Vec<u32> = sources.iter().map(Segment::slot_count).collect();
-            let count = write_merged(&layouts, &slots, order, &index)?;
-            let layout = IvfLayout::open(&index)?;
-            build_runs(&layout, target)?.write(&runs)?;
-            Runs::open(&runs, &layout, target)?;
-            Ok::<u64, VectorStoreError>(count)
-        })();
-        let placed = result.map_err(|error| error.to_string()).and_then(|count| {
-            let place = |from: &Path, to: &Path| {
-                files::rename_into_place(from, to).map_err(|error| error.to_string())
-            };
-            if let Some(rotation) = &rotations[0] {
-                files::write_atomically(&beside(target, "ivf.rot"), rotation)
-                    .map_err(|error| error.to_string())?;
-            }
-            place(&runs, &beside(target, "ivf.runs"))?;
-            place(&index, &beside(target, "ivf.faiss"))?;
-            Ok(count)
-        });
-        if placed.is_err() {
-            let _ = fs::remove_file(&index);
-            let _ = fs::remove_file(&runs);
-        }
-        placed
+        let (index, _) = carried
+            .write_index(&staging, sources, order, false, cancel)
+            .map_err(|error| error.to_string())?;
+        carried.place(&index, target)
     })();
     match carried {
-        Ok(count) => log::info!(
-            "Compaction of {}: the IVF index carried over, {count} vectors in {:.1?}",
+        Ok(()) => log::info!(
+            "Compaction of {}: the IVF index carried over, {} vectors in {:.1?}",
             dir.display(),
+            order.len(),
             started.elapsed()
         ),
         Err(reason) => log::warn!(
@@ -618,5 +748,26 @@ fn carry_ivf(
              is scanned",
             dir.display()
         ),
+    }
+}
+
+/// SHA-256 of the file at `path`, read in 1 MiB blocks, cancellable between them.
+fn sha256_file(path: &Path, cancel: &CancellationToken) -> Result<[u8; 32], SemanticSearchError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(io_error(format!("reading {}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SemanticSearchError::Cancelled);
+        }
+        let read = file
+            .read(&mut buffer)
+            .map_err(io_error(format!("reading {}", path.display())))?;
+        if read == 0 {
+            return Ok(hasher.finalize().into());
+        }
+        hasher.update(&buffer[..read]);
     }
 }

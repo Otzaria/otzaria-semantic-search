@@ -4,7 +4,7 @@
 use super::files::{sha256_hex, write_pointer};
 use super::*;
 use crate::semantic::chunk_key::ChunkKey;
-use crate::semantic::ivf::faiss::write_test_index;
+use crate::semantic::ivf::faiss::{write_test_index, write_test_index_trained_on};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::ivf::sidecar_paths;
@@ -96,8 +96,9 @@ fn releases(work: &TempDir) -> [(PathBuf, String); 2] {
     out.try_into().unwrap()
 }
 
-/// The base and delta installed at `dir`, an IVF index and runs table beside the base.
-fn full_set(work: &TempDir, dir: &Path) {
+/// The base and delta installed at `dir`, an IVF index and runs table beside the base —
+/// and, `delta_indexed`, beside the delta, on the base's quantizer.
+fn full_set(work: &TempDir, dir: &Path, delta_indexed: bool) {
     for (segment, manifest) in releases(work) {
         install_package(
             dir,
@@ -115,20 +116,18 @@ fn full_set(work: &TempDir, dir: &Path) {
     }
     let set = SegmentSet::open(dir).unwrap();
     let base = &set.segments()[0];
-    let vectors: Vec<f32> = (0..base.slot_count())
-        .flat_map(|slot| {
-            base.vector(slot)
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let vectors = decoded(base);
     let (index, runs) = sidecar_paths(base.path());
     write_test_index(&index, DIM, NLIST, &vectors);
     let layout = IvfLayout::open(&index).unwrap();
     build_runs(&layout, base).unwrap().write(&runs).unwrap();
+    if delta_indexed {
+        let delta = &set.segments()[1];
+        let (index, runs) = sidecar_paths(delta.path());
+        write_test_index_trained_on(&index, DIM, NLIST, &vectors, &decoded(delta));
+        let layout = IvfLayout::open(&index).unwrap();
+        build_runs(&layout, delta).unwrap().write(&runs).unwrap();
+    }
 }
 
 /// A copy of the set at `from` in `to`, its base replaced by its vectorless form, and no
@@ -182,15 +181,23 @@ struct Pair {
 }
 
 fn pair(name: &str) -> Pair {
+    pair_with(name, false)
+}
+
+fn pair_with(name: &str, delta_indexed: bool) -> Pair {
     let work = TempDir::new(name);
     let (full_dir, vectorless_dir) = (work.join("full"), work.join("vectorless"));
-    full_set(&work, &full_dir);
+    full_set(&work, &full_dir, delta_indexed);
     vectorless_copy(&full_dir, &vectorless_dir);
     let full = SegmentSet::open(&full_dir).unwrap();
     let vectorless = SegmentSet::open(&vectorless_dir).unwrap();
     assert!(full.segments()[0].has_vectors());
     assert!(!vectorless.segments()[0].has_vectors());
-    assert_eq!((full.ivf_segments(), vectorless.ivf_segments()), (1, 1));
+    let indexed = 1 + usize::from(delta_indexed);
+    assert_eq!(
+        (full.ivf_segments(), vectorless.ivf_segments()),
+        (indexed, indexed)
+    );
     assert_eq!(full.info().slots_dead, 30);
     Pair {
         _work: work,
@@ -345,9 +352,11 @@ fn a_vectorless_base_without_its_index_does_not_open() {
     refusal("no index");
 }
 
+/// With a delta that has no index — or none on its base's quantizer — the codes cannot be
+/// carried over, and a set holding a vectorless segment is not compacted.
 #[test]
-fn a_set_with_a_vectorless_segment_is_not_compacted() {
-    let pair = pair("vectorless_compact");
+fn a_vectorless_set_whose_indexes_cannot_be_carried_over_is_not_compacted() {
+    let pair = pair("vectorless_compact_refused");
     let dir = pair.vectorless_dir.clone();
     drop(pair.vectorless);
     let policy = CompactionPolicy {
@@ -356,14 +365,63 @@ fn a_set_with_a_vectorless_segment_is_not_compacted() {
     };
     match compact(&dir, &policy, None, &CancellationToken::new()) {
         Err(SemanticSearchError::VectorStore(VectorStoreError::CommitFailed { reason })) => {
-            assert!(
-                reason.contains("keeps its vectors in its IVF index"),
-                "{reason}"
-            )
+            assert!(reason.contains("cannot be carried over"), "{reason}");
+            assert!(reason.contains("has no IVF index"), "{reason}");
         }
         other => panic!("{other:?}"),
     }
     assert!(SegmentSet::open(&dir).is_ok(), "the set is left as it was");
+}
+
+/// A vectorless base and a delta indexed on its quantizer compact into one vectorless
+/// segment, its index carried over code for code: it answers as the full set compacted
+/// alike, whose index is carried over too.
+#[test]
+fn a_vectorless_set_compacts_into_a_vectorless_segment_with_its_codes_carried_over() {
+    let pair = pair_with("vectorless_compact", true);
+    let (full_dir, vectorless_dir) = (pair.full_dir.clone(), pair.vectorless_dir.clone());
+    drop(pair.full);
+    drop(pair.vectorless);
+    let policy = CompactionPolicy {
+        force: true,
+        ..CompactionPolicy::default()
+    };
+    let cancel = CancellationToken::new();
+    for dir in [&full_dir, &vectorless_dir] {
+        let report = compact(dir, &policy, None, &cancel).unwrap();
+        assert!(report.compacted);
+        assert_eq!(report.slots_after, BOOKS * PER_BOOK + 10 - 30);
+    }
+    let full = SegmentSet::open(&full_dir).unwrap();
+    let vectorless = SegmentSet::open(&vectorless_dir).unwrap();
+    assert_eq!((full.segments().len(), vectorless.segments().len()), (1, 1));
+    assert!(full.segments()[0].has_vectors());
+    assert!(!vectorless.segments()[0].has_vectors());
+    assert_eq!((full.ivf_segments(), vectorless.ivf_segments()), (1, 1));
+    assert_ne!(
+        full.segments()[0].segment_id(),
+        vectorless.segments()[0].segment_id()
+    );
+    let binding = vectorless.segments()[0].ivf_binding().unwrap();
+    assert_eq!(binding.source_segment_id, [0; 16]);
+    vectorless.segments()[0]
+        .verify_blocks(&cancel, |_| {})
+        .unwrap();
+
+    let filter: BookSet = ["id:new", &book(6)].into_iter().collect();
+    let mut random = Random(17);
+    for _ in 0..4 {
+        let query = random.unit(DIM);
+        for books in [None, Some(&filter)] {
+            for top_k in [10, 5_000] {
+                let request = request(top_k, books);
+                assert_eq!(
+                    scans(&full, &query, &request, &[]),
+                    scans(&vectorless, &query, &request, &[])
+                );
+            }
+        }
+    }
 }
 
 /// Reranked, a full indexed base scores every slot from its own vectors: its hits, under
