@@ -464,6 +464,7 @@ pub fn compact(
             .map_err(io_error(format!("removing {}", partial.display())))?;
     }
     let segment = Segment::open(&target)?;
+    carry_ivf(dir, segments, &order, &segment, cancel);
     let mut generation = NewGeneration::empty(&document.identity, &document.codec_params_sha256);
     generation.library_release_tag = document.library_release_tag.clone();
     generation.push(
@@ -510,4 +511,97 @@ pub fn compact(
         hints_refreshed: refreshed,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+/// The compacted segment's IVF index, carried over from its sources' when each has one,
+/// bound to it, all on one quantizer — a base's and the deltas built on it: a slot's code is
+/// the same in any of them, so the new index takes each slot's code from its source, with no
+/// training and no vectors. Beside the new segment before its generation is committed, and
+/// with the segment's garbage should the commit not happen. Best effort: without it the
+/// segment is scanned, as one a compaction left unindexed always was.
+fn carry_ivf(
+    dir: &Path,
+    sources: &[Segment],
+    order: &[(u16, u32)],
+    target: &Segment,
+    cancel: &CancellationToken,
+) {
+    use crate::semantic::ivf::layout::IvfLayout;
+    use crate::semantic::ivf::merge::write_merged;
+    use crate::semantic::ivf::runs::{build_runs, Runs};
+    let beside = |segment: &Segment, extension: &str| segment.path().with_extension(extension);
+    if sources
+        .iter()
+        .any(|source| !beside(source, "ivf.faiss").exists())
+    {
+        return;
+    }
+    let started = Instant::now();
+    let carried = (|| -> Result<u64, String> {
+        let layouts = sources
+            .iter()
+            .map(|source| {
+                let layout = IvfLayout::open(&beside(source, "ivf.faiss"))?;
+                Runs::open(&beside(source, "ivf.runs"), &layout, source)?;
+                Ok(layout)
+            })
+            .collect::<Result<Vec<_>, VectorStoreError>>()
+            .map_err(|error| error.to_string())?;
+        let rotations: Vec<Option<Vec<u8>>> = sources
+            .iter()
+            .map(|source| fs::read(beside(source, "ivf.rot")).ok())
+            .collect();
+        if rotations.iter().any(|rotation| rotation != &rotations[0]) {
+            return Err("the sources' indexes are not under one rotation".to_string());
+        }
+        let width = layouts[0].dim() as u64 + 8;
+        let needed = order.len() as u64 * width + (64 << 20);
+        if space::available(dir).is_some_and(|available| available < needed) {
+            return Err(format!("{needed} bytes are not free"));
+        }
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let staging = dir.join(STAGING_DIR);
+        let index = staging.join("compacted.ivf.faiss.partial");
+        let runs = staging.join("compacted.ivf.runs.partial");
+        let result = (|| {
+            let layouts: Vec<&IvfLayout> = layouts.iter().collect();
+            let slots: Vec<u32> = sources.iter().map(Segment::slot_count).collect();
+            let count = write_merged(&layouts, &slots, order, &index)?;
+            let layout = IvfLayout::open(&index)?;
+            build_runs(&layout, target)?.write(&runs)?;
+            Runs::open(&runs, &layout, target)?;
+            Ok::<u64, VectorStoreError>(count)
+        })();
+        let placed = result.map_err(|error| error.to_string()).and_then(|count| {
+            let place = |from: &Path, to: &Path| {
+                files::rename_into_place(from, to).map_err(|error| error.to_string())
+            };
+            if let Some(rotation) = &rotations[0] {
+                files::write_atomically(&beside(target, "ivf.rot"), rotation)
+                    .map_err(|error| error.to_string())?;
+            }
+            place(&runs, &beside(target, "ivf.runs"))?;
+            place(&index, &beside(target, "ivf.faiss"))?;
+            Ok(count)
+        });
+        if placed.is_err() {
+            let _ = fs::remove_file(&index);
+            let _ = fs::remove_file(&runs);
+        }
+        placed
+    })();
+    match carried {
+        Ok(count) => log::info!(
+            "Compaction of {}: the IVF index carried over, {count} vectors in {:.1?}",
+            dir.display(),
+            started.elapsed()
+        ),
+        Err(reason) => log::warn!(
+            "Compaction of {}: the IVF index is not carried over ({reason}); the new segment \
+             is scanned",
+            dir.display()
+        ),
+    }
 }

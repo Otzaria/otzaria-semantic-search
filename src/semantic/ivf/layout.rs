@@ -59,6 +59,10 @@ pub struct IvfLayout {
     vmin: Box<[f32]>,
     vdiff: Box<[f32]>,
     lists: Box<[List]>,
+    /// Where the inverted lists' table starts: every byte before it is the trained index.
+    lists_at: usize,
+    /// No direct map is stored: nothing before `lists_at` names a vector.
+    no_direct_map: bool,
 }
 
 impl std::fmt::Debug for IvfLayout {
@@ -284,9 +288,10 @@ impl IvfLayout {
             ));
         }
 
+        let mut no_direct_map = false;
         match c.u8("the direct map's type")? {
             0 => {
-                c.vector(8, "the direct map")?;
+                no_direct_map = c.vector(8, "the direct map")?.0 == 0;
             }
             1 => {
                 c.vector(8, "the direct map")?;
@@ -338,6 +343,7 @@ impl IvfLayout {
         }
         let by_residual = c.bool("by_residual")?;
 
+        let lists_at = c.at;
         let lists = c.fourcc("the inverted lists' type")?;
         if &lists != b"ilar" {
             return unsupported(format!(
@@ -427,8 +433,24 @@ impl IvfLayout {
             vmin: vmin.into(),
             vdiff: vdiff.into(),
             lists: table.into(),
+            lists_at,
+            no_direct_map,
             map,
         })
+    }
+
+    /// The file's bytes before its inverted lists — the trained index, empty — with the
+    /// header's vector count set to `ntotal`: what an index of other vectors on the same
+    /// quantizer starts with. `None` when the file stores a direct map, which names the
+    /// vectors it holds.
+    pub fn head_bytes(&self, ntotal: u64) -> Option<Vec<u8>> {
+        if !self.no_direct_map {
+            return None;
+        }
+        let mut head = self.map[..self.lists_at].to_vec();
+        // "IwSq", d i32, then ntotal i64.
+        head[8..16].copy_from_slice(&(ntotal as i64).to_le_bytes());
+        Some(head)
     }
 
     pub fn path(&self) -> &Path {

@@ -1,8 +1,9 @@
 //! A base and a delta installed as a release installs them, each with or without the IVF
 //! index beside it, searched through the indexes and checked against the exact scan of the
 //! same set: tombstoned slots never come back, a key the delta ships again comes from the
-//! delta, a delta's foreign records reach the base's slots, and a compaction's new segment
-//! is scanned until an index is built for its own bytes.
+//! delta, a delta's foreign records reach the base's slots, and a compaction carries
+//! indexes on one quantizer over to its new segment, which is otherwise scanned until an
+//! index is built for its own bytes.
 
 use super::*;
 use crate::semantic::chunk_key::ChunkKey;
@@ -242,12 +243,17 @@ const ON_BASE: f32 = 0.05;
 /// The same hits, scores within the 8-bit codes' rounding — `tolerance` for the delta's
 /// index, [`OWN`] for the base's — in order.
 fn assert_alike(exact: &[VectorHit], via_ivf: &[VectorHit], tolerance: f32) {
+    assert_alike_within(exact, via_ivf, [OWN, tolerance]);
+}
+
+/// [`assert_alike`], scores within `tolerance[seg]`.
+fn assert_alike_within(exact: &[VectorHit], via_ivf: &[VectorHit], tolerance: [f32; 2]) {
     assert_eq!(exact.len(), via_ivf.len());
     assert_eq!(by_key(exact), by_key(via_ivf));
     let scores: BTreeMap<_, _> = exact.iter().map(|hit| (hit.key, hit.score)).collect();
     for hit in via_ivf {
         let off = (scores[&hit.key] - hit.score).abs();
-        let allowed = if hit.seg == 0 { OWN } else { tolerance };
+        let allowed = tolerance[hit.seg as usize];
         assert!(off < allowed, "{} vs {}", scores[&hit.key], hit.score);
     }
     assert!(via_ivf
@@ -372,26 +378,9 @@ fn an_indexed_delta_beside_an_unindexed_base_answers_as_the_scan() {
     check_set(&mut set, 4, OWN);
 }
 
-/// A compaction writes a segment of its own id: the old indexes are not beside it, and
-/// theirs — or any index not built from its bytes — is refused there. Its own is used.
-#[test]
-fn a_compacted_segment_is_scanned_until_an_index_of_its_own_is_built() {
-    let work = TempDir::new("ivf_set_compact");
-    let (dir, base, delta) = installed(&work);
-    {
-        let set = SegmentSet::open(&dir).unwrap();
-        index_beside(&set.segments()[0], Index::Trained(NLIST));
-        index_beside(&set.segments()[1], Index::On(&sidecar_paths(&base).0));
-    }
-    let before = {
-        let mut set = SegmentSet::open(&dir).unwrap();
-        let query = Random(5).unit(DIM);
-        set.set_use_ivf(false);
-        set.scan(&query, &request(None, 50), &CancellationToken::new())
-            .unwrap()
-    };
+fn compact_now(dir: &Path) {
     let report = compact(
-        &dir,
+        dir,
         &CompactionPolicy {
             force: true,
             ..CompactionPolicy::default()
@@ -401,10 +390,87 @@ fn a_compacted_segment_is_scanned_until_an_index_of_its_own_is_built() {
     )
     .unwrap();
     assert!(report.compacted);
+}
+
+/// A hit's key and exact score.
+fn scored(hits: &[VectorHit]) -> Vec<(ChunkKey, u32)> {
+    hits.iter()
+        .map(|hit| (hit.key, hit.score.to_bits()))
+        .collect()
+}
+
+/// A base and a delta indexed on one quantizer: the compacted segment's index is theirs,
+/// each slot's code copied under its new id, so its searches score every vector exactly as
+/// theirs did. The old indexes go with their generation.
+#[test]
+fn a_compaction_carries_indexes_on_one_quantizer_over_to_its_segment() {
+    let work = TempDir::new("ivf_set_carry");
+    let (dir, base, delta) = installed(&work);
+    {
+        let set = SegmentSet::open(&dir).unwrap();
+        index_beside(&set.segments()[0], Index::Trained(NLIST));
+        index_beside(&set.segments()[1], Index::On(&sidecar_paths(&base).0));
+    }
+    let queries: Vec<Vec<f32>> = (0..4).map(|seed| Random(40 + seed).unit(DIM)).collect();
+    let filter = books([0, 6, 8]);
+    let search = |set: &SegmentSet| -> Vec<Vec<(ChunkKey, u32)>> {
+        let cancel = CancellationToken::new();
+        queries
+            .iter()
+            .flat_map(|query| {
+                [None, Some(&filter)]
+                    .map(|books| scored(&set.scan(query, &request(books, 300), &cancel).unwrap()))
+            })
+            .collect()
+    };
+    let before = search(&SegmentSet::open(&dir).unwrap());
+
+    compact_now(&dir);
+    let mut set = SegmentSet::open(&dir).unwrap();
+    assert_eq!(set.segments().len(), 1);
+    assert_eq!(set.ivf_segments(), 1, "the index is carried over");
+    assert_eq!(search(&set), before);
+    let live = set.info().slots_live as usize;
+    let (exact, via_ivf) = both(&mut set, &queries[0], None, live);
+    // The delta's codes, carried over, are on the base's ranges still.
+    assert_alike_within(&exact, &via_ivf, [ON_BASE; 2]);
+
+    drop(set);
+    retire_previous(&dir).unwrap();
+    for old in [&base, &delta] {
+        let (old_index, old_runs) = sidecar_paths(old);
+        assert!(!old.exists() && !old_index.exists() && !old_runs.exists());
+    }
+}
+
+/// Indexes on two quantizers — a delta trained alone — or a segment without one are not
+/// carried over: the compacted segment is scanned, the old segments' sidecars and any
+/// index not built from its bytes are refused beside it, and its own is used.
+#[test]
+fn a_compacted_segment_is_scanned_until_an_index_of_its_own_is_built() {
+    let work = TempDir::new("ivf_set_compact");
+    let (dir, base, delta) = installed(&work);
+    {
+        let set = SegmentSet::open(&dir).unwrap();
+        index_beside(&set.segments()[0], Index::Trained(NLIST));
+        index_beside(&set.segments()[1], Index::Trained(4));
+    }
+    let before = {
+        let mut set = SegmentSet::open(&dir).unwrap();
+        let query = Random(5).unit(DIM);
+        set.set_use_ivf(false);
+        set.scan(&query, &request(None, 50), &CancellationToken::new())
+            .unwrap()
+    };
+    compact_now(&dir);
     let compacted = {
         let set = SegmentSet::open(&dir).unwrap();
         assert_eq!(set.segments().len(), 1);
-        assert_eq!(set.ivf_segments(), 0, "no index is beside a new segment");
+        assert_eq!(
+            set.ivf_segments(),
+            0,
+            "two quantizers: nothing carried over"
+        );
         set.segments()[0].path().to_path_buf()
     };
     let same = |set: &SegmentSet| {
@@ -412,11 +478,7 @@ fn a_compacted_segment_is_scanned_until_an_index_of_its_own_is_built() {
         let hits = set
             .scan(&query, &request(None, 50), &CancellationToken::new())
             .unwrap();
-        assert_eq!(hits.len(), 50);
-        assert_eq!(
-            hits.iter().map(|hit| hit.key).collect::<Vec<_>>(),
-            before.iter().map(|hit| hit.key).collect::<Vec<_>>()
-        );
+        assert_eq!(scored(&hits), scored(&before));
     };
     same(&SegmentSet::open(&dir).unwrap());
 
@@ -451,14 +513,19 @@ fn a_compacted_segment_is_scanned_until_an_index_of_its_own_is_built() {
     let query = Random(6).unit(DIM);
     let (exact, via_ivf) = both(&mut set, &query, None, live);
     assert_alike(&exact, &via_ivf, OWN);
+}
 
-    // The old segments and their sidecars go with the generation that used them.
-    drop(set);
-    retire_previous(&dir).unwrap();
-    for old in [&base, &delta] {
-        let (old_index, old_runs) = sidecar_paths(old);
-        assert!(!old.exists() && !old_index.exists() && !old_runs.exists());
+/// A delta without an index: nothing to carry over.
+#[test]
+fn a_compaction_of_a_partly_indexed_set_carries_nothing_over() {
+    let work = TempDir::new("ivf_set_partly");
+    let (dir, _, _) = installed(&work);
+    {
+        let set = SegmentSet::open(&dir).unwrap();
+        index_beside(&set.segments()[0], Index::Trained(NLIST));
     }
+    compact_now(&dir);
+    assert_eq!(SegmentSet::open(&dir).unwrap().ivf_segments(), 0);
 }
 
 /// A release published again under the same id — the same keys in the same slots, other

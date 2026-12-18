@@ -332,7 +332,7 @@ fn threads() -> usize {
 
 /// Each slot's place in the index, `list << 32 | offset`, from the index's ids, on every
 /// core. Refuses ids that are not each of the segment's slots exactly once.
-fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<AtomicU64>, String> {
+pub(crate) fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<AtomicU64>, String> {
     if layout.ntotal() != u64::from(slot_count) {
         return Err(format!(
             "the index holds {} vectors and the segment {slot_count} slots",

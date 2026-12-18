@@ -6,10 +6,12 @@
 //! * [`runs`] maps each book of the segment to its slots' runs inside the lists, so a
 //!   search filtered to a few books scans exactly those codes.
 //! * [`prefetch`] asks the OS for the pages a search is about to read.
+//! * [`merge`] writes a compacted segment's index from its sources' on one quantizer.
 //! * `faiss` (feature `faiss-ivf`) is the linked library: open, search, filter; and
 //!   `SegmentIvf` puts the four together for one segment.
 
 pub mod layout;
+pub mod merge;
 pub mod prefetch;
 pub mod runs;
 

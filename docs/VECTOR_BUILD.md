@@ -365,8 +365,13 @@ calls `install_ivf` with the downloaded index: it is checked against the manifes
 install kept and against the segment, its runs table is built there (about 0.1 s for the
 11.5M-slot base), and the files are placed beside the segment.
 
-A segment a device compacts is never published, so no index is published for it: it is
-scanned exactly until the next base (see the IVF notes in `tools/ivf/README.md`).
+A segment a device compacts is never published, so no index is published for it. When
+every segment compacted has an index, all on one quantizer — a base's and deltas built with
+`--base-index` on it — the compaction carries them over: each new slot's 8-bit code is
+copied from where it was, under its new id, with no training and no vectors, and its runs
+table is built. Otherwise (a delta trained alone, or without an index) the compacted
+segment is scanned exactly until the next base. So deltas should always be built on the
+published base's quantizer.
 
 A removed book's records go when their keys go. A record of a removed book whose key
 lives on in another book stays in the device's set, and a resolver drops it as stale. A
