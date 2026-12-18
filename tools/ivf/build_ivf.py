@@ -53,6 +53,7 @@ BLOCK_SIZE = 1 << 20
 READABLE_FORMATS = (2, 3)
 SECTION_BLOCKSUMMED = 1 << 1
 FLAG_BASE, FLAG_DELTA, FLAG_COMPACTED = 1, 2, 4
+FLAG_VECTORLESS = 32  # its vectors are an index's codes: index the full segment instead
 
 CODEC_PARAMS = 0x0003
 SLOT_KEYS = 0x0010
@@ -157,6 +158,9 @@ class Segment:
             raise BuildError(f"{path}: header CRC is {actual:08x}, the header declares {stored:08x}")
         if block_size != BLOCK_SIZE:
             raise BuildError(f"{path}: block size {block_size}, not {BLOCK_SIZE}")
+        if self.flags & FLAG_VECTORLESS:
+            raise BuildError(f"{path}: a vectorless segment; build the index from the full segment "
+                             "it was stripped from")
         if sections > MAX_SECTIONS:
             raise BuildError(f"{path}: {sections} sections, more than {MAX_SECTIONS}")
         self.segment_id = header[32:48].hex()

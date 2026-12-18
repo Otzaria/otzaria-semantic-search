@@ -63,6 +63,8 @@ Commands:
                                       identity has to declare for it.
   ivf-runs [options]                  Write a segment's runs table: where each book's
                                       slots lie in its IVF index's lists.
+  strip-vectors [options]             Write a segment again without its vectors, which
+                                      its IVF index then holds alone.
 
 Options for 'search':
   --dir <path>       Directory holding semantic database (default: "./semantic_db")
@@ -202,6 +204,11 @@ Options for 'ivf-runs':
   --segment <path>           The segment, X.oxv
   --index <path>             Its IVF index, X.ivf.faiss, whose ids are the segment's slots
   --out <path>               The runs table to write, X.ivf.runs; read back and checked
+
+Options for 'strip-vectors':
+  --segment <path>           The full segment, X.oxv, its index X.ivf.faiss beside it
+  --out-dir <path>           Where to write Y.oxv, Y.ivf.runs and Y.ivf.faiss (a hard link to
+                             the index, or a copy across file systems); Y is a new id
 
 Options for 'model-checksum':
   --model-file <path>        An .onnx graph, its tokenizer.json beside it. No other kind of
@@ -423,6 +430,7 @@ fn main() {
         "release-files" => run_release_files(&args),
         "model-checksum" => run_model_checksum(&args),
         "ivf-runs" => run_ivf_runs(&args),
+        "strip-vectors" => run_strip_vectors(&args),
         "help" | "-h" | "--help" => {
             print_usage();
         }
@@ -465,6 +473,42 @@ fn run_ivf_runs(args: &[String]) {
     println!("Books:    {}", runs.book_count());
     println!("Runs:     {} (built in {built:.2?})", runs.run_count());
     println!("Written:  {} ({size} bytes, checked)", out.display());
+}
+
+/// Write a segment's vectorless form beside a copy of its index (`semantic::ivf::strip`).
+fn run_strip_vectors(args: &[String]) {
+    use otzaria_semantic_search::semantic::ivf::strip::strip_beside;
+    use otzaria_semantic_search::semantic::oxv::reader::Segment;
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let segment = Segment::open(Path::new(&require_arg(args, "--segment")))
+        .unwrap_or_else(|error| exit_with("Could not open the segment", error));
+    let out_dir = PathBuf::from(require_arg(args, "--out-dir"));
+    let started = std::time::Instant::now();
+    let stripped = strip_beside(&segment, &out_dir)
+        .unwrap_or_else(|error| exit_with("The segment could not be stripped", error));
+    println!("=== Vectorless segment ===");
+    println!(
+        "From:     {} ({} bytes)",
+        segment.path().display(),
+        segment.size()
+    );
+    println!(
+        "Written:  {} ({} bytes, id {}, SHA-256 {})",
+        stripped.segment.path.display(),
+        stripped.segment.size,
+        hex(&stripped.segment.segment_id),
+        hex(&stripped.segment.sha256)
+    );
+    println!("Runs:     {}", stripped.runs.display());
+    println!(
+        "Index:    {} ({})",
+        stripped.index.display(),
+        if stripped.linked { "hard link" } else { "copy" }
+    );
+    println!(
+        "Took:     {:.2?}, every file read back and checked",
+        started.elapsed()
+    );
 }
 
 /// Validate a model the way `build` and the runtime will, and print what an identity has
