@@ -880,7 +880,7 @@ impl Drop for SetLock {
     /// Unlocked, not only closed: a process spawned meanwhile shares the descriptor until it
     /// execs, and closing ours would leave the lock held by its copy.
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let _ = crate::file_lock::unlock(&self.file);
     }
 }
 
@@ -895,7 +895,7 @@ impl SetLock {
             .write(true)
             .open(&path)
             .map_err(io_error(format!("opening {}", path.display())))?;
-        match file.try_lock() {
+        match crate::file_lock::try_lock(&file) {
             Ok(()) => Ok(Some(Self { file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => {
