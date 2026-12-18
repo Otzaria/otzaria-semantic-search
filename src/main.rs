@@ -63,6 +63,8 @@ Commands:
                                       identity has to declare for it.
   ivf-runs [options]                  Write a segment's runs table: where each book's
                                       slots lie in its IVF index's lists.
+  release-ivf [options]               Name the IVF index built for a release's segment in
+                                      its manifest, for clients to install beside it.
 
 Options for 'search':
   --dir <path>       Directory holding semantic database (default: "./semantic_db")
@@ -202,6 +204,12 @@ Options for 'ivf-runs':
   --segment <path>           The segment, X.oxv
   --index <path>             Its IVF index, X.ivf.faiss, whose ids are the segment's slots
   --out <path>               The runs table to write, X.ivf.runs; read back and checked
+
+Options for 'release-ivf':
+  --release <path>           An assembled release.json, its segment.oxv beside it
+  --index <path>             The segment's IVF index, its ids the segment's slots
+  --rotation <path>          The index's rotation, when it was built with --rotate
+  --out <path>               The manifest to write (default: --release, in place)
 
 Options for 'model-checksum':
   --model-file <path>        An .onnx graph, its tokenizer.json beside it. No other kind of
@@ -423,6 +431,7 @@ fn main() {
         "release-files" => run_release_files(&args),
         "model-checksum" => run_model_checksum(&args),
         "ivf-runs" => run_ivf_runs(&args),
+        "release-ivf" => run_release_ivf(&args),
         "help" | "-h" | "--help" => {
             print_usage();
         }
@@ -1201,6 +1210,31 @@ fn run_release_files(args: &[String]) {
         println!("{}  {} bytes  {}", file.file, file.size, file.sha256);
     }
     println!("Manifest SHA-256 {sha256}");
+}
+
+fn run_release_ivf(args: &[String]) {
+    use otzaria_semantic_search::distribution::assemble::release_with_ivf;
+    let release = PathBuf::from(require_arg(args, "--release"));
+    let out = parse_arg(args, "--out").map_or_else(|| release.clone(), PathBuf::from);
+    let rotation = parse_arg(args, "--rotation").map(PathBuf::from);
+    let (manifest, sha256) = release_with_ivf(
+        &release,
+        Path::new(&require_arg(args, "--index")),
+        rotation.as_deref(),
+        &out,
+    )
+    .unwrap_or_else(|error| exit_with("Could not add the IVF index", error));
+    let ivf = manifest.ivf.expect("just added");
+    println!("\n=== IVF index of segment {} ===", manifest.segment_id);
+    println!("Index:    {} bytes  {}", ivf.index.size, ivf.index.sha256);
+    println!("Lists:    {}", ivf.nlist);
+    if let Some(rotation) = &ivf.rotation {
+        println!("Rotation: {} bytes  {}", rotation.size, rotation.sha256);
+    }
+    if let Some(base) = &ivf.base_segment_id {
+        println!("On base:  {base}");
+    }
+    println!("Written:  {} (SHA-256 {sha256})", out.display());
 }
 
 /// SHA-256 of a file, streamed; exits naming the file when it cannot be read.

@@ -794,6 +794,74 @@ pub fn release_with_files(
     Ok((manifest, hex(&sha256(json.as_bytes()))))
 }
 
+/// `release` with the IVF index built for its segment — and the index's rotation, if it
+/// was built with one — named in its `ivf`, written to `out`; and the SHA-256 of what was
+/// written. The index must hold the segment's slots as its ids, each once, at the
+/// segment's width: the runs table a client builds from the two is built here first. A
+/// delta's base, when `<index>.json` beside it (what `tools/ivf/build_ivf.py` writes)
+/// names one, is recorded.
+///
+/// # Errors
+///
+/// [`PackError`] when a file cannot be read or written, the segment beside `release` is
+/// not the one it describes, or the index is not one of the segment's.
+pub fn release_with_ivf(
+    release: &Path,
+    index: &Path,
+    rotation: Option<&Path>,
+    out: &Path,
+) -> Result<(ReleaseManifest, String), PackError> {
+    use crate::semantic::ivf::layout::IvfLayout;
+    use crate::semantic::segment_set::{ReleaseIvf, ReleaseSegment};
+    let mut manifest: ReleaseManifest = crate::distribution::files::read_json(release)?;
+    let segment_path = release.with_file_name(SEGMENT_FILE);
+    let segment = Segment::open(&segment_path)?;
+    if hex(&segment.segment_id()) != manifest.segment_id {
+        return Err(malformed(format!(
+            "{} is segment {}, and {} describes {}",
+            segment_path.display(),
+            hex(&segment.segment_id()),
+            release.display(),
+            manifest.segment_id
+        )));
+    }
+    let layout = IvfLayout::open(index)?;
+    if layout.ntotal() != u64::from(segment.slot_count()) || layout.dim() != segment.codec().dim() {
+        return Err(malformed(format!(
+            "{} holds {} vectors of width {}, and its segment {} of width {}",
+            index.display(),
+            layout.ntotal(),
+            layout.dim(),
+            segment.slot_count(),
+            segment.codec().dim()
+        )));
+    }
+    crate::semantic::ivf::runs::build_runs(&layout, &segment)?;
+    let digest = |path: &Path| {
+        FileDigest::of(path).map(|digest| ReleaseSegment {
+            sha256: digest.sha256,
+            size: digest.size,
+        })
+    };
+    let built: Option<serde_json::Value> = std::fs::read(index.with_extension("json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let base_segment_id = built.as_ref().and_then(|meta| {
+        meta["training"]["base_segment"]["segment_id"]
+            .as_str()
+            .map(str::to_string)
+    });
+    manifest.ivf = Some(ReleaseIvf {
+        index: digest(index)?,
+        nlist: layout.nlist() as u32,
+        rotation: rotation.map(digest).transpose()?,
+        base_segment_id,
+    });
+    let json = manifest.to_json();
+    write_atomically(out, json.as_bytes())?;
+    Ok((manifest, hex(&sha256(json.as_bytes()))))
+}
+
 /// The name a release's segment is published under, before `.oxv.zst`:
 /// `otzaria-vectors-<id8>-v<from>-v<to>` for a delta, `otzaria-vectors-<id8>-v<to>-base`
 /// for a base.

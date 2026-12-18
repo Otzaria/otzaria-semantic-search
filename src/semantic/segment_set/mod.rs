@@ -38,15 +38,17 @@ mod install;
 #[cfg(all(test, feature = "faiss-ivf"))]
 mod ivf_tests;
 mod retry;
+mod sidecar;
 mod space;
 #[cfg(test)]
 mod tests;
 
 pub use compact::{compact, CompactionPolicy, CompactionReport};
 pub use install::{
-    install_package, ApplyReport, InstallExpectation, InstallSource, ReleaseFile, ReleaseManifest,
-    ReleaseSegment,
+    install_package, ApplyReport, InstallExpectation, InstallSource, ReleaseFile, ReleaseIvf,
+    ReleaseManifest, ReleaseSegment,
 };
+pub use sidecar::{install_ivf, IvfInstallReport, IvfSource};
 
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;

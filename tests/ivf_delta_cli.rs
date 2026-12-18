@@ -1,8 +1,9 @@
-//! The IVF sidecars of a base and a delta built as a release is: the CLI plans, embeds and
-//! assembles both under a fitted rotation, `tools/ivf/build_ivf.py` indexes the base from
-//! the warehouse and the delta on the base's quantizer, and `ivf-runs` maps their books.
-//! Installed as a client installs them, with the sidecars beside the segments, the set's
-//! searches through them answer as its exact scan.
+//! The IVF indexes of a base and a delta, published and installed as a release's are: the
+//! CLI plans, embeds and assembles both under a fitted rotation, `tools/ivf/build_ivf.py`
+//! indexes the base from the warehouse and the delta on the base's quantizer, and
+//! `release-ivf` names each in its release's manifest; a client installs the segments,
+//! then each index with `install_ivf`, which builds its runs table. The set's searches
+//! through them answer as its exact scan.
 //!
 //! Ignored, and a no-op unless `OTZARIA_IVF_PYTHON` names a Python with numpy and
 //! faiss-cpu 1.16.1:
@@ -21,7 +22,8 @@ use otzaria_semantic_search::semantic::chunker::ChunkerConfig;
 use otzaria_semantic_search::semantic::oxv::scan::ScanRequest;
 use otzaria_semantic_search::semantic::resolve::{BookSet, VectorHit};
 use otzaria_semantic_search::semantic::segment_set::{
-    install_package, InstallExpectation, InstallSource, ReleaseManifest, SegmentSet,
+    install_ivf, install_package, InstallExpectation, InstallSource, IvfSource, ReleaseManifest,
+    SegmentSet,
 };
 use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage, TextIdentity};
 use sha2::{Digest, Sha256};
@@ -307,15 +309,18 @@ fn install(set: &Path, dir: &str) {
     .unwrap();
 }
 
-/// `build_ivf.py` beside `segment`, then `ivf-runs`.
-fn sidecars(python: &str, segment: &Path, warehouse: &str, base_index: Option<&Path>) -> PathBuf {
+/// What the publisher does after assembling: `build_ivf.py` indexes the release's segment
+/// from the warehouse — a delta on its base's quantizer — and `release-ivf` names the index
+/// in the release's manifest. The index's path.
+fn publish_ivf(python: &str, release: &str, warehouse: &str, base_index: Option<&Path>) -> PathBuf {
+    let segment = Path::new(release).join(SEGMENT_FILE);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/ivf/build_ivf.py");
     let mut command = Command::new(python);
     command
         .arg("-I")
         .arg(&script)
         .arg("--segment")
-        .arg(segment)
+        .arg(&segment)
         .arg("--warehouse")
         .arg(warehouse);
     match base_index {
@@ -329,17 +334,34 @@ fn sidecars(python: &str, segment: &Path, warehouse: &str, base_index: Option<&P
         String::from_utf8_lossy(&output.stderr)
     );
     let index = segment.with_extension("ivf.faiss");
-    let runs = segment.with_extension("ivf.runs");
-    ok(&[
-        "ivf-runs",
-        "--segment",
-        &segment.to_string_lossy(),
+    let text = ok(&[
+        "release-ivf",
+        "--release",
+        &Path::new(release).join(RELEASE_FILE).to_string_lossy(),
         "--index",
         &index.to_string_lossy(),
-        "--out",
-        &runs.to_string_lossy(),
     ]);
+    assert!(text.contains("Lists:    16"), "{text}");
     index
+}
+
+/// What the client does once a segment is installed: the release's index, beside it.
+fn install_index(set: &Path, release: &str) {
+    let (_, manifest) = self::release(release);
+    let index = Path::new(release)
+        .join(SEGMENT_FILE)
+        .with_extension("ivf.faiss");
+    let report = install_ivf(
+        set,
+        &IvfSource {
+            segment_id: &manifest.segment_id,
+            index: &index,
+            rotation: None,
+        },
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(report.runs > 0);
 }
 
 /// A hit's segment, slot and records.
@@ -439,25 +461,45 @@ fn a_base_and_a_delta_indexed_by_the_release_tools_answer_as_the_scan() {
         "{text}"
     );
 
+    let base_index = publish_ivf(&python, &base, warehouse, None);
+    publish_ivf(&python, &delta, warehouse, Some(&base_index));
+    let (_, delta_manifest) = release(&delta);
+    let (_, base_manifest) = release(&base);
+    let delta_ivf = delta_manifest.ivf.expect("named by release-ivf");
+    assert_eq!(
+        delta_ivf.base_segment_id,
+        Some(base_manifest.segment_id.clone())
+    );
+    assert_eq!(delta_ivf.nlist, 16);
+
     let set_dir = work.0.join("vectors");
     install(&set_dir, &base);
     install(&set_dir, &delta);
-    let (base_segment, delta_segment) = {
+    assert_eq!(SegmentSet::open(&set_dir).unwrap().ivf_segments(), 0);
+    install_index(&set_dir, &base);
+    install_index(&set_dir, &delta);
+    // The runs table the client built is the one `ivf-runs` writes.
+    let installed = set_dir
+        .join("segments")
+        .join(format!("{}.ivf.runs", base_manifest.segment_id));
+    let written = work.path("base.ivf.runs");
+    ok(&[
+        "ivf-runs",
+        "--segment",
+        &Path::new(&base).join(SEGMENT_FILE).to_string_lossy(),
+        "--index",
+        &base_index.to_string_lossy(),
+        "--out",
+        &written,
+    ]);
+    assert_eq!(
+        std::fs::read(&installed).unwrap(),
+        std::fs::read(&written).unwrap()
+    );
+    {
         let set = SegmentSet::open(&set_dir).unwrap();
         assert_eq!(set.codec().name(), "rot192-i8i4");
-        (
-            set.segments()[0].path().to_path_buf(),
-            set.segments()[1].path().to_path_buf(),
-        )
-    };
-    let base_index = sidecars(&python, &base_segment, warehouse, None);
-    sidecars(&python, &delta_segment, warehouse, Some(&base_index));
-    let delta_meta: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(delta_segment.with_extension("ivf.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(delta_meta["training"]["trained"], false);
-    assert_eq!(delta_meta["training"]["base_segment"]["kind"], "base");
+    }
 
     let mut set = SegmentSet::open(&set_dir).unwrap();
     assert_eq!(set.ivf_segments(), 2);

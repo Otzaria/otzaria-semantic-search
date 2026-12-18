@@ -69,6 +69,7 @@ JSON ב־camelCase, `format: "otzaria-vectors-release"`, `formatVersion: 1`
 | `provenance` | מי הטמיע: §4.4 |
 | `files` | הקבצים להורדה (דחוסים/מחולקים), בצורת `PatchFileEntry` של ה־updater; עניינו של הלקוח |
 | `requires`, `builtBy` | ללקוח ולאנשים; ה־crate אינו קורא אותם |
+| `ivf` | אופציונלי: אינדקס ה־IVF שפורסם ליד ה־segment — `index` (`sha256`, `size` של `<id>.ivf.faiss`), `nlist`, `rotation` (של `<id>.ivf.rot`, כשנבנה עם סיבוב), `baseSegmentId` (ה־base שה־quantizer שלו שימש delta). נגזר מה־segment, ולכן מחוץ לחבילה ול־digest שלה; `release-ivf` כותב אותו, ו־`install_ivf` מתקין לפיו — §5.1 |
 | `createdAt` | חותמת זמן |
 
 **ה־SHA-256 של בתי ה־manifest מתפרסם מחוץ לו**, ונמסר להתקנה כ־
@@ -447,12 +448,24 @@ SHA-256 מעל `"otzaria-vector-identity-v1\n"` ושורת `path=value\n` לכל
 ├── segments/<sid>.oxv           segments, בלתי משתנים: שם שאינו נכתב על בתים אחרים
 ├── segments/<sid>.package.json  ה־manifest שה־segment הותקן ממנו
 ├── segments/<sid>.corrupt       פסק דין: ה־SHA-256 של מה שהקובץ מחזיק, והסיבה; דור שמונה בתים אחרים אינו נפתח
+├── segments/<sid>.ivf.faiss     אופציונלי: אינדקס ה־IVF שה־manifest מונה (`ivf`), כפי שפורסם
+├── segments/<sid>.ivf.rot       הסיבוב שלו, כשנבנה עם אחד
+├── segments/<sid>.ivf.runs      טבלת ה־runs, נבנית על המכשיר מהאינדקס ומה־segment, וקשורה לשניהם (OXVRUNS1 v2)
 ├── gen-000007/set.json          דור אחד: אילו segments, באיזה סדר, ספירות, זהות
 ├── gen-000007/<sid>.del         bitmap של slots מתים ב־segment, בדור הזה (OXVDEL1)
 ├── gen-000007/<sid>.links       לאן כל רשומת foreign של delta מצביעה, בדור הזה (OXVLNK1)
 ├── staging/                     עבודה בתהליך; שחזור מוחק
 └── incoming/                    מקום שבו המארח מניח הורדה כדי שההתקנה תיקח אותה
 ```
+
+קובצי ה־IVF אינם חלק מההתקנה: `install_ivf` מתקין אותם אחריה — עם ה־segment, מאוחר
+יותר, או לעולם לא — אחרי שבדק אותם מול ה־`ivf` של `<sid>.package.json` ומול ה־segment,
+ובנה את טבלת ה־runs (שבריר שנייה גם ל־11.5 מיליון slots). טבלת ה־runs רושמת את ה־CRC של
+ה־header של ה־segment (שמכיל את ה־CRC של כל section, ודרך BLOCK_CRCS של כל block) ואת
+טביעת האצבע של האינדקס, כך ש־sidecar אינו נפתח ליד בתים אחרים שקיבלו את שם הקובץ — שחרור
+שפורסם שוב באותו id — ולא ליד אינדקס אחר. sidecar שנדחה עולה במהירות, לא בתוצאות: ה־segment
+נסרק במלואו. הם הולכים עם שאר קובצי ה־segment כשאף דור אינו משתמש בו, ו־segment שדחיסה
+כותבת מקבל שם חדש, ולכן אינו נפתח עם sidecar עד שנבנה אחד לבתים שלו.
 
 כל קובץ נכתב פעם אחת, בשם זמני, מוזרם לדיסק ומוחלף ב־rename, והתיקייה שלו מוזרמת לדיסק
 לפני שמצביע מונה אותו: ה־segment ו־`segments/`, קובצי הדור, הרשומה של הדור החדש בתיקיית
