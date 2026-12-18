@@ -4249,3 +4249,100 @@ fn a_reader_of_the_retired_generation_keeps_answering() {
     assert!(retire_previous(&dir).unwrap().retired);
     assert_eq!(everything(&reader, 4), answers);
 }
+
+/// Occurrence rows are checked with the block CRCs, not at open: an install refuses a
+/// segment whose rows are unsound, a set already holding one opens and searches without
+/// using the row, and a scrub condemns it.
+#[test]
+fn unsound_occurrence_rows_are_refused_by_install_and_scrub_not_open() {
+    use crate::semantic::oxv::format::{Header, SectionKind};
+    use crate::semantic::oxv::occurrence::Occurrence;
+    use crate::semantic::oxv::testing::reseal;
+    use crate::semantic::oxv::writer::SegmentBuilder;
+    use sha2::{Digest, Sha256};
+    let work = TempDir::new("unsound_occurrence_rows");
+    let identity = identity();
+    let mut spec = spec(PackageKind::Base, 0, 29);
+    spec.identity_digest = identity.identity_digest();
+    let mut builder = SegmentBuilder::new(spec, codec());
+    builder
+        .add_book_windowed("a", &[(key(1), 0), (key(2), 1)], &[0, 1], &[], &[])
+        .unwrap();
+    let rows =
+        [(key(1), 0, key(1), 0), (key(2), 1, key(1), 1)].map(|(key, hint, anchor, window)| {
+            Occurrence {
+                key,
+                book: 0,
+                hint,
+                anchor,
+                window,
+            }
+        });
+    builder.add_occurrences("a", &rows).unwrap();
+    let path = work.join("base.oxv");
+    let mut sink = builder.write(&path).unwrap();
+    sink.push_f32(&vector_of(1)).unwrap();
+    sink.push_f32(&vector_of(2)).unwrap();
+    let mut written = sink.finish().unwrap();
+    let install_at = |dir: &Path, written: &crate::semantic::oxv::writer::WrittenSegment| {
+        let manifest = ReleaseManifest::for_segment(
+            written,
+            &identity,
+            codec().params_sha256(),
+            test_provenance(),
+            "2026-12-18T00:00:00Z".to_string(),
+        );
+        install_package(
+            dir,
+            &InstallSource {
+                segment: &path,
+                manifest_json: &manifest.to_json(),
+            },
+            &expectation(),
+            &CancellationToken::new(),
+        )
+    };
+    // Every row of key(2) names a book the segment lacks.
+    let damage = |file: &Path| {
+        let mut bytes = std::fs::read(file).unwrap();
+        let section = *Header::decode(&bytes)
+            .unwrap()
+            .sections
+            .iter()
+            .find(|entry| entry.kind == SectionKind::Occurrences.code())
+            .unwrap();
+        let book = section.offset as usize + 44 + 16;
+        bytes[book..book + 4].copy_from_slice(&99u32.to_le_bytes());
+        reseal(&mut bytes);
+        std::fs::write(file, &bytes).unwrap();
+        bytes
+    };
+    let refused = |result: Result<_, SemanticSearchError>| match result {
+        Err(SemanticSearchError::VectorStore(VectorStoreError::Corrupted { reason })) => {
+            assert!(reason.contains("invalid book or hint"), "{reason}")
+        }
+        other => panic!("an unsound occurrence row was accepted: {other:?}"),
+    };
+
+    let dir = work.join("vectors");
+    install_at(&dir, &written).unwrap();
+    let id = info(&dir).unwrap().unwrap().segments[0].id.clone();
+    damage(&dir.join(format!("segments/{id}.oxv")));
+    let set = SegmentSet::open(&dir).unwrap();
+    let hits = everything(&set, 1);
+    assert_eq!(hits.len(), 2);
+    assert!(hits
+        .values()
+        .all(|(_, records)| records.iter().all(|(book, _)| book == "a")));
+    let mut records = Vec::new();
+    set.book_occurrences("a", &mut records);
+    assert_eq!(records.len(), 2);
+    drop(set);
+    refused(scrub(&dir, &CancellationToken::new()).map(|_| ()));
+    assert!(dir.join(format!("segments/{id}.corrupt")).exists());
+
+    written.sha256 = Sha256::digest(damage(&path)).into();
+    let fresh = work.join("fresh");
+    refused(install_at(&fresh, &written).map(|_| ()));
+    assert_eq!(info(&fresh).unwrap(), None);
+}
