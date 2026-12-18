@@ -1161,21 +1161,30 @@ pub fn info(dir: &Path) -> Result<Option<SetInfo>, SemanticSearchError> {
 }
 
 /// Read every block of every segment of the live generation and check its CRC, and every
-/// occurrence row — the checks opening leaves out, run on demand. A segment that fails is condemned by a verdict
+/// occurrence row, then the whole runs table of every index that opens beside a segment —
+/// the checks opening leaves out, run on demand. A segment that fails is condemned by a verdict
 /// (`segments/<id>.corrupt`) naming the SHA-256 of the bytes that failed, so every later open
 /// and [`info()`] pass its generation over rather than serve it, until an install writes or
 /// verifies the segment again; and the scrub returns [`VectorStoreError::Corrupted`].
 ///
+/// A runs table that fails ([`IvfVectors::verify`](crate::semantic::ivf::IvfVectors::verify))
+/// is set aside as `segments/<id>.ivf.runs.corrupt`, under the set's lock, and the scrub
+/// returns [`VectorStoreError::Corrupted`]: the index no longer opens, so the segment is
+/// scanned, or — a vectorless segment, which has nothing else — its generation does not open
+/// and the set falls back to `PREVIOUS`, until [`install_ivf`] builds the table again. With
+/// the lock held elsewhere the table stays where it is, and the error says so.
+///
 /// When the bytes that failed are no longer the file's — an install replaced it while the
-/// scrub read it — nothing is condemned, and the scrub returns a report marked
+/// scrub read it — nothing is condemned or set aside, and the scrub returns a report marked
 /// [`ScrubReport::superseded`]: scrub again to check what the set holds now.
 pub fn scrub(dir: &Path, cancel: &CancellationToken) -> Result<ScrubReport, SemanticSearchError> {
     let started = std::time::Instant::now();
     let set = SegmentSet::open(dir)?;
     let mut bytes = 0u64;
+    let (generation, segments) = (set.generation(), set.segments.len() as u32);
     let report = |bytes, superseded| ScrubReport {
-        generation: set.generation(),
-        segments: set.segments.len() as u32,
+        generation,
+        segments,
         bytes_checked: bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
         superseded,
@@ -1201,7 +1210,64 @@ pub fn scrub(dir: &Path, cancel: &CancellationToken) -> Result<ScrubReport, Sema
             return Err(error.into());
         }
     }
-    Ok(report(bytes, false))
+    let mut damaged = None;
+    for (segment, entry) in set.segments.iter().zip(&set.document.segments) {
+        cancel.checkpoint()?;
+        // An index that does not open is not used already, or its generation did not open.
+        let Ok(Some(index)) = crate::semantic::ivf::IvfVectors::open_beside(segment) else {
+            continue;
+        };
+        match index.verify(segment) {
+            Ok(()) => bytes += index.runs().file_len(),
+            Err(VectorStoreError::Corrupted { reason }) => {
+                damaged = Some((entry.id.clone(), segment.path().to_path_buf(), reason));
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let Some((id, segment_path, reason)) = damaged else {
+        return Ok(report(bytes, false));
+    };
+    files::damage_found();
+    drop(set);
+    if set_runs_aside(dir, &segment_path, &reason)? {
+        log::error!("Scrub of {}: {reason}", dir.display());
+        return Err(corrupted(reason).into());
+    }
+    log::warn!(
+        "Scrub of {}: {reason} — in a runs table segment {id} no longer has, so nothing is set \
+         aside",
+        dir.display()
+    );
+    Ok(report(bytes, true))
+}
+
+/// Set the damaged runs table beside `segment` aside, as `<id>.ivf.runs.corrupt`, so its
+/// index no longer opens: whether it was there to set aside. Under the set's lock, the table
+/// is opened and verified again first — one an install replaced since passes, stays, and is
+/// `false`. A lock held elsewhere refuses.
+fn set_runs_aside(dir: &Path, segment: &Path, reason: &str) -> Result<bool, SemanticSearchError> {
+    let Some(_lock) = SetLock::try_take(dir)? else {
+        return Err(corrupted(format!(
+            "{reason}; the set is locked, so the table is still in use: scrub again"
+        ))
+        .into());
+    };
+    let reopened = Segment::open(segment)?;
+    let still_damaged = match crate::semantic::ivf::IvfVectors::open_beside(&reopened) {
+        Ok(Some(index)) => index.verify(&reopened).is_err(),
+        Ok(None) => return Ok(false),
+        Err(_) => true,
+    };
+    if !still_damaged {
+        return Ok(false);
+    }
+    let runs = crate::semantic::ivf::sidecar_paths(segment).1;
+    let aside = segment.with_extension("ivf.runs.corrupt");
+    files::rename_into_place(&runs, &aside)
+        .map_err(io_error(format!("setting {} aside", runs.display())))?;
+    Ok(true)
 }
 
 /// What [`retire_previous`] did.

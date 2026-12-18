@@ -618,6 +618,67 @@ fn a_vectorless_release_installs_with_its_index_and_answers_as_the_full_one() {
     }
 }
 
+/// A vectorless base's runs table that a scrub finds damaged is set aside: with nothing
+/// else to hold its vectors, the generation no longer opens, until `install_ivf` builds the
+/// table again.
+#[test]
+fn a_scrub_sets_a_vectorless_segments_damaged_runs_table_aside_until_its_index_is_installed() {
+    use crate::semantic::segment_set::{install_ivf, IvfSource};
+    let work = TempDir::new("vectorless_scrub_runs");
+    let dir = work.join("vectorless");
+    let [(base, _), _] = releases(&work);
+    let id = install_release(&work, &base, &dir, true);
+    let cancel = CancellationToken::new();
+    scrub(&dir, &cancel).unwrap();
+    let segment = dir.join(SEGMENTS_DIR).join(format!("{id}.oxv"));
+    let runs = sidecar_paths(&segment).1;
+    crate::semantic::ivf::runs::tests::scramble(&runs, 6);
+    {
+        let set = SegmentSet::open(&dir).unwrap();
+        let query = Random(14).unit(DIM);
+        let filter: BookSet = [book(2)].into_iter().collect();
+        for books in [None, Some(&filter)] {
+            match set.scan(&query, &request(20, books), &cancel) {
+                Ok(_) | Err(VectorStoreError::Corrupted { .. }) => {}
+                Err(other) => panic!("{other}"),
+            }
+        }
+    }
+
+    match scrub(&dir, &cancel) {
+        Err(SemanticSearchError::VectorStore(VectorStoreError::Corrupted { reason })) => {
+            assert!(reason.contains("runs table"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!runs.exists());
+    match SegmentSet::open(&dir) {
+        Err(SemanticSearchError::VectorStore(
+            VectorStoreError::OpenFailed { reason } | VectorStoreError::Corrupted { reason },
+        )) => assert!(
+            reason.contains("keeps its vectors in its IVF index"),
+            "{reason}"
+        ),
+        other => panic!("opened without its runs table: {other:?}"),
+    }
+
+    let index = work
+        .join("release-vectorless")
+        .join(format!("{id}.ivf.faiss"));
+    install_ivf(
+        &dir,
+        &IvfSource {
+            segment_id: &id,
+            index: &index,
+            rotation: None,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(SegmentSet::open(&dir).unwrap().ivf_segments(), 1);
+    scrub(&dir, &cancel).unwrap();
+}
+
 /// Neither `release-ivf` nor `install_ivf` takes for a vectorless segment an index other
 /// than the one it names.
 #[test]

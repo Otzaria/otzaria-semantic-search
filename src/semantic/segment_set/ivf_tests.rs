@@ -521,6 +521,54 @@ fn a_compacted_segment_is_scanned_until_an_index_of_its_own_is_built() {
     assert_alike(&exact, &via_ivf, OWN);
 }
 
+/// A runs table damaged past its header opens and is searched without a panic, wrong as its
+/// answers may be; a scrub sets it aside, and the segment is scanned after.
+#[test]
+fn a_scrub_sets_a_damaged_runs_table_aside_and_its_segment_is_scanned() {
+    let work = TempDir::new("ivf_set_scrub_runs");
+    let (dir, base, _) = installed(&work);
+    {
+        let set = SegmentSet::open(&dir).unwrap();
+        index_beside(&set.segments()[0], Index::Trained(NLIST));
+        index_beside(&set.segments()[1], Index::Trained(4));
+    }
+    let cancel = CancellationToken::new();
+    let sound = scrub(&dir, &cancel).unwrap();
+    let runs = sidecar_paths(&base).1;
+    crate::semantic::ivf::runs::tests::scramble(&runs, 3);
+
+    let set = SegmentSet::open(&dir).unwrap();
+    assert_eq!(set.ivf_segments(), 2);
+    let live = set.info().slots_live as usize;
+    let query = Random(8).unit(DIM);
+    let filter = books([0, 1, 5, 8]);
+    for filter in [None, Some(&books([1])), Some(&filter)] {
+        for k in [10, live] {
+            match set.scan(&query, &request(filter, k), &cancel) {
+                Ok(_) | Err(VectorStoreError::Corrupted { .. }) => {}
+                Err(other) => panic!("{other}"),
+            }
+        }
+    }
+    drop(set);
+
+    match scrub(&dir, &cancel) {
+        Err(SemanticSearchError::VectorStore(VectorStoreError::Corrupted { reason })) => {
+            assert!(reason.contains("runs table"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!runs.exists());
+    assert!(base.with_extension("ivf.runs.corrupt").exists());
+    let mut set = SegmentSet::open(&dir).unwrap();
+    assert_eq!(set.ivf_segments(), 1);
+    check_set(&mut set, 4, OWN);
+    drop(set);
+    let again = scrub(&dir, &cancel).unwrap();
+    assert!(!again.superseded);
+    assert!(again.bytes_checked < sound.bytes_checked);
+}
+
 /// A delta without an index: nothing to carry over.
 #[test]
 fn a_compaction_of_a_partly_indexed_set_carries_nothing_over() {
