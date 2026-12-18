@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// One book of a segment, as the reader holds it.
@@ -78,6 +79,7 @@ pub struct Segment {
     /// The block-summed sections, in directory order, for [`Self::verify_blocks`].
     blocksummed: Vec<(SectionKind, Range<usize>)>,
     prefetched: OncePages,
+    occurrences_wanted: AtomicBool,
 }
 
 impl std::fmt::Debug for Segment {
@@ -522,6 +524,7 @@ impl Segment {
             block_crcs: range(&crcs_entry),
             blocksummed,
             prefetched: OncePages::new(map.len()),
+            occurrences_wanted: AtomicBool::new(false),
             header,
             map,
         };
@@ -626,6 +629,16 @@ impl Segment {
             }
         }
         self.check_occurrences(cancel)
+    }
+
+    /// For a search that looks up many keys — one under a filter — ask once for all of
+    /// OCCURRENCES ahead, so its lookups find the rows read in rather than fault each.
+    pub fn want_occurrences(&self) {
+        if !self.occurrences_wanted.load(Ordering::Relaxed)
+            && !self.occurrences_wanted.swap(true, Ordering::Relaxed)
+        {
+            self.read_ahead_occurrences();
+        }
     }
 
     /// A pass over every OCCURRENCES row: the advice that keeps lookups from reading around

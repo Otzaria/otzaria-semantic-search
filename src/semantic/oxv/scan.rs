@@ -1756,6 +1756,9 @@ fn effective_role(
     let snapshots = if books.is_none() {
         &set.segments[seg as usize + 1..]
     } else {
+        for view in set.segments {
+            view.segment.want_occurrences();
+        }
         set.segments
     };
     let key = source.key(slot);
