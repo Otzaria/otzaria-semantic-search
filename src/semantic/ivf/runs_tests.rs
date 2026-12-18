@@ -88,12 +88,30 @@ fn a_written_table_opens_mapped_and_equal() {
     built.write(&path).unwrap();
     assert_eq!(
         std::fs::metadata(&path).unwrap().len() as usize,
-        48 + 8 * (segment.books().len() + 1) + 12 * built.run_count() + 4
+        56 + 8 * (segment.books().len() + 1)
+            + 12 * built.run_count()
+            + 2 * segment.slot_count() as usize
+            + 4
     );
     let opened = Runs::open(&path, &layout, &segment).unwrap();
     assert_eq!(opened.all(), built.all());
     assert_eq!(opened.to_bytes(), built.to_bytes());
+    assert_eq!(opened.index_head_crc32(), layout.head_crc32());
     check_coverage(&opened, &layout, &segment);
+}
+
+#[test]
+fn each_slot_names_the_list_that_holds_it() {
+    let dir = TempDir::new("ivf_runs_slot_lists");
+    let (_, _, segment, layout) = fixture(&dir, 5);
+    let path = dir.join("seg.ivf.runs");
+    build_runs(&layout, &segment).unwrap().write(&path).unwrap();
+    let runs = Runs::open(&path, &layout, &segment).unwrap();
+    assert_eq!(runs.slot_count(), segment.slot_count());
+    for slot in 0..segment.slot_count() {
+        let ids = layout.ids(runs.slot_list(slot));
+        assert!(ids.iter().any(|id| id == i64::from(slot)), "slot {slot}");
+    }
 }
 
 fn refusal(path: &Path, bytes: &[u8], layout: &IvfLayout, segment: &Segment) -> String {
@@ -121,7 +139,8 @@ fn a_damaged_or_foreign_table_is_refused() {
     let (_, _, segment, layout) = fixture(&dir, 3);
     let good = build_runs(&layout, &segment).unwrap().to_bytes();
     let path = dir.join("bad.ivf.runs");
-    let runs_at = 48 + 8 * (segment.books().len() + 1);
+    let runs_at = 56 + 8 * (segment.books().len() + 1);
+    let lists_at = good.len() - 4 - 2 * segment.slot_count() as usize;
 
     let mut flipped = good.clone();
     flipped[runs_at] ^= 1;
@@ -142,7 +161,7 @@ fn a_damaged_or_foreign_table_is_refused() {
 
     // A book start that falls back.
     let mut falling = good.clone();
-    falling[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+    falling[64..72].copy_from_slice(&u64::MAX.to_le_bytes());
     let reason = refusal(&path, &resealed(falling), &layout, &segment);
     assert!(reason.contains("do not rise"), "{reason}");
 
@@ -151,6 +170,29 @@ fn a_damaged_or_foreign_table_is_refused() {
     short.drain(runs_at..runs_at + 12);
     let reason = refusal(&path, &resealed(short), &layout, &segment);
     assert!(reason.contains("do not fill"), "{reason}");
+
+    // A table of the first version: no head CRC, no slots' lists.
+    let mut v1 = good.clone();
+    v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let reason = refusal(&path, &resealed(v1), &layout, &segment);
+    assert!(reason.contains("version 1"), "{reason}");
+
+    // Built against another training of the index.
+    let mut other_index = good.clone();
+    other_index[44] ^= 1;
+    let reason = refusal(&path, &resealed(other_index), &layout, &segment);
+    assert!(reason.contains("other than"), "{reason}");
+
+    // A slot naming a list past the last, and one naming another list than its own.
+    let mut past_last = good.clone();
+    past_last[lists_at..lists_at + 2].copy_from_slice(&(NLIST as u16).to_le_bytes());
+    let reason = refusal(&path, &resealed(past_last), &layout, &segment);
+    assert!(reason.contains("past"), "{reason}");
+    let mut moved = good.clone();
+    let list = u16::from_le_bytes([moved[lists_at], moved[lists_at + 1]]);
+    moved[lists_at..lists_at + 2].copy_from_slice(&((list + 1) % NLIST as u16).to_le_bytes());
+    let reason = refusal(&path, &resealed(moved), &layout, &segment);
+    assert!(reason.contains("which holds"), "{reason}");
 }
 
 #[test]
@@ -159,11 +201,26 @@ fn an_index_whose_ids_are_not_the_slots_is_refused() {
     let (_, index_path, segment, _) = fixture(&dir, 4);
     let bytes = std::fs::read(&index_path).unwrap();
     let layout = IvfLayout::open(&index_path).unwrap();
-    // The first id of the first non-empty list, made a copy of the second's.
+    // The first id of a list made a copy of its second: out of order.
     let list = (0..NLIST).find(|&l| layout.list_len(l) >= 2).unwrap();
     let at = layout.ids_range(list).start;
+    let mut unordered = bytes.clone();
+    unordered.copy_within(at + 8..at + 16, at);
+    std::fs::write(&index_path, &unordered).unwrap();
+    let error = build_runs(&IvfLayout::open(&index_path).unwrap(), &segment)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("ascend"), "{error}");
+
+    // The first id of a list made one of another list's, still below its second.
+    let second = layout.ids(list).get(1);
+    let copied = (0..NLIST)
+        .filter(|&other| other != list)
+        .flat_map(|other| layout.ids(other).iter())
+        .find(|&id| id < second)
+        .unwrap();
     let mut twice = bytes.clone();
-    twice.copy_within(at + 8..at + 16, at);
+    twice[at..at + 8].copy_from_slice(&copied.to_le_bytes());
     std::fs::write(&index_path, &twice).unwrap();
     let layout = IvfLayout::open(&index_path).unwrap();
     let error = build_runs(&layout, &segment).unwrap_err().to_string();

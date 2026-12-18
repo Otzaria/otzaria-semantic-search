@@ -529,6 +529,13 @@ impl Codec {
         matches!(self.kind, CodecKind::I8SymVec | CodecKind::RotI8I4(_))
     }
 
+    /// Whether a scan's rank of a vector is the order of its cosine with the query —
+    /// `f32` and `rot192-i8i4` — so it compares with an IVF index's scores. The int8 codecs
+    /// rank by integer sums in their own scale.
+    pub fn ranks_are_cosines(&self) -> bool {
+        matches!(self.kind, CodecKind::F32 | CodecKind::RotI8I4(_))
+    }
+
     /// Whether a component can fall outside what the codec encodes, and is counted when it
     /// does: `i8-sym-dim`'s scales and `rot192-i8i4`'s tail ranges.
     pub fn can_clip(&self) -> bool {

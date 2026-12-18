@@ -162,6 +162,15 @@ def rot_segment(tmp_path, rng, n=40, dim=8, head=6, tail=2):
                       nibbles=nibbles, scales=scales, head=head, tail=tail)
 
 
+def test_a_vectorless_segment_is_refused(tmp_path):
+    keys = np.frombuffer(b"".join(sha(i)[:8] for i in range(4)), np.uint8).reshape(4, 8)
+    path = write_oxv(tmp_path / "v.oxv", format_version=3, codec_id=ivf.CODEC_F32, dim=4, keys=keys,
+                     params=f32_params(4), vectors=unit(np.random.default_rng(1), 4, 4),
+                     flags=ivf.FLAG_BASE | ivf.FLAG_VECTORLESS)
+    with pytest.raises(ivf.BuildError, match="vectorless"):
+        ivf.Segment(path)
+
+
 def test_rot_i8i4_decodes_to_the_original_space_by_hand(tmp_path):
     rng = np.random.default_rng(1)
     path, p = rot_segment(tmp_path, rng)

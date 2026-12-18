@@ -39,6 +39,8 @@ mod retry;
 mod space;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "faiss-ivf"))]
+mod vectorless_tests;
 
 pub use compact::{compact, CompactionPolicy, CompactionReport};
 pub use install::{
@@ -160,10 +162,12 @@ pub struct SegmentSet {
     reverse: Vec<ReverseLink>,
     duplicate_slots: DuplicateSlots,
     info: SetInfo,
-    /// Each segment's IVF index, when one sits beside it and opens.
+    /// Each segment's IVF index, when one sits beside it and opens; always, for a vectorless
+    /// segment.
     #[cfg(feature = "faiss-ivf")]
     ivf: Vec<Option<crate::semantic::ivf::SegmentIvf>>,
-    /// Off, every search scans: what a comparison with the exact scan needs.
+    /// Off, every segment with vectors of its own is scanned: what a comparison with the
+    /// exact scan needs. A vectorless segment is searched through its index regardless.
     #[cfg(feature = "faiss-ivf")]
     use_ivf: bool,
     /// On, the IVF only picks candidates, and the scan's scorer scores them.
@@ -347,17 +351,35 @@ impl SegmentSet {
             .map(|links| links.iter().filter(|link| link.target().is_none()).count() as u64)
             .collect();
         let info = info_of(&document, &dead, &unresolved, false);
-        // A damaged or foreign index costs speed, never results: its segment is scanned.
+        // A damaged or foreign index costs speed, never results: its segment is scanned. A
+        // vectorless segment cannot be: without its index the generation does not open.
         #[cfg(feature = "faiss-ivf")]
         let ivf = segments
             .iter()
-            .map(|segment| {
-                crate::semantic::ivf::SegmentIvf::open_beside(segment).unwrap_or_else(|error| {
-                    log::warn!("{}: IVF index not used: {error}", segment.path().display());
-                    None
-                })
-            })
-            .collect();
+            .map(
+                |segment| match crate::semantic::ivf::SegmentIvf::open_beside(segment) {
+                    Ok(Some(ivf)) => Ok(Some(ivf)),
+                    Ok(None) if !segment.has_vectors() => {
+                        Err(no_index(segment, "none sits beside it".to_string()))
+                    }
+                    Err(error) if !segment.has_vectors() => {
+                        Err(no_index(segment, error.to_string()))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(error) => {
+                        log::warn!("{}: IVF index not used: {error}", segment.path().display());
+                        Ok(None)
+                    }
+                },
+            )
+            .collect::<Result<_, SemanticSearchError>>()?;
+        #[cfg(not(feature = "faiss-ivf"))]
+        if let Some(segment) = segments.iter().find(|segment| !segment.has_vectors()) {
+            return Err(no_index(
+                segment,
+                "this build searches no IVF index (feature faiss-ivf)".to_string(),
+            ));
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             pointer: pointer.clone(),
@@ -460,9 +482,11 @@ impl SegmentSet {
         self.use_ivf = on;
     }
 
-    /// Whether the candidates an IVF search returns are scored again from the segment's
-    /// own vectors, so every hit's score is the exact scan's and the IVF only decides which
-    /// slots are weighed. Off by default: hits then carry the index's 8-bit scores.
+    /// Whether a segment that holds its vectors, searched through its IVF index, has every
+    /// slot scored from them as the exact scan scores it — the candidates the IVF returns,
+    /// the slots a filter gathers or a host names, `decode_slot` — so the IVF only decides
+    /// which slots are weighed. Off by default: every slot of an indexed segment then
+    /// carries the index's 8-bit score, as a vectorless segment's always does.
     #[cfg(feature = "faiss-ivf")]
     pub fn set_ivf_rerank(&mut self, on: bool) {
         self.ivf_rerank = on;
@@ -474,10 +498,38 @@ impl SegmentSet {
         self.ivf.iter().filter(|ivf| ivf.is_some()).count()
     }
 
+    /// Segment `seg`'s index, when searches go through it: always for a vectorless
+    /// segment, and for one with its own vectors while IVF searches are on and its codec's
+    /// ranks compare with the index's cosines.
+    #[cfg(feature = "faiss-ivf")]
+    fn ivf_in_use(&self, seg: usize) -> Option<&crate::semantic::ivf::SegmentIvf> {
+        let segment = &self.segments[seg];
+        self.ivf[seg].as_ref().filter(|_| {
+            !segment.has_vectors() || (self.use_ivf && segment.codec().ranks_are_cosines())
+        })
+    }
+
     #[cfg(feature = "faiss-ivf")]
     fn ivf_views(&self) -> Option<Vec<Option<&crate::semantic::ivf::SegmentIvf>>> {
-        (self.use_ivf && self.ivf.iter().any(Option::is_some))
-            .then(|| self.ivf.iter().map(Option::as_ref).collect())
+        let views: Vec<_> = (0..self.segments.len())
+            .map(|seg| self.ivf_in_use(seg))
+            .collect();
+        views.iter().any(Option::is_some).then_some(views)
+    }
+
+    /// What scores each segment's single slots in place of its VECTORS: its index, where
+    /// searches go through it.
+    fn slot_indexes(&self) -> Vec<Option<&crate::semantic::ivf::IvfVectors>> {
+        #[cfg(feature = "faiss-ivf")]
+        {
+            (0..self.segments.len())
+                .map(|seg| self.ivf_in_use(seg).map(|ivf| ivf.vectors()))
+                .collect()
+        }
+        #[cfg(not(feature = "faiss-ivf"))]
+        {
+            vec![None; self.segments.len()]
+        }
     }
 
     pub(crate) fn scan_selected(
@@ -494,7 +546,18 @@ impl SegmentSet {
             segments: &views,
             reverse_links: &self.reverse,
         };
-        scan::scan_selected(&set, &prepared, request, selected, penalties, cancel)
+        let indexes = self.slot_indexes();
+        scan::scan_selected(
+            &set,
+            &indexes,
+            query,
+            &prepared,
+            request,
+            selected,
+            penalties,
+            cancel,
+            self.ivf_rerank(),
+        )
     }
 
     /// The same ordered hits as [`Self::scan`] for each query. Scanning the vectors
@@ -734,9 +797,11 @@ impl SegmentSet {
             .collect()
     }
 
-    /// The vector `slot` holds, as its segment's codec decodes it ([`Codec::decode`]), into
-    /// `out`, which must be the set's width; `false`, leaving `out` as it was, for a slot
-    /// that is not live in this generation or holds another key.
+    /// The vector `slot` holds, as its segment's codec decodes it ([`Codec::decode`]) — or,
+    /// for a segment searched through its IVF index, as the index decodes its 8-bit code —
+    /// into `out`, which must be the set's width; `false`, leaving `out` as it was, for a
+    /// slot that is not live in this generation or holds another key, or whose code its
+    /// index does not hold where its runs table says.
     ///
     /// The reconstruction the scan scores, not a renormalized vector: its dot product with a
     /// unit query is the score a scan gives the slot before any penalty, to within the
@@ -748,6 +813,17 @@ impl SegmentSet {
         let segment = &self.segments[slot.seg as usize];
         if !segment.key(slot.slot).same_text(slot.key) {
             return false;
+        }
+        if let Some(index) = self.slot_indexes()[slot.seg as usize]
+            .filter(|_| scan::ranks_through_index(segment, self.ivf_rerank()))
+        {
+            return match index.decode(slot.slot, out) {
+                Ok(()) => true,
+                Err(error) => {
+                    log::error!("{error}");
+                    false
+                }
+            };
         }
         segment.codec().decode(
             segment.vector(slot.slot),
@@ -779,12 +855,14 @@ impl SegmentSet {
         };
         scan::score_slots_many(
             &set,
+            &self.slot_indexes(),
             self.codec(),
             &self.duplicate_slots,
             queries,
             slots,
             window_penalty,
             cancel,
+            self.ivf_rerank(),
         )
     }
 
@@ -802,7 +880,27 @@ impl SegmentSet {
             segments: &views,
             reverse_links: &self.reverse,
         };
-        scan::score_selected_slots_many(&set, self.codec(), queries, slots, cancel)
+        scan::score_selected_slots_many(
+            &set,
+            &self.slot_indexes(),
+            self.codec(),
+            queries,
+            slots,
+            cancel,
+            self.ivf_rerank(),
+        )
+    }
+
+    /// Whether a full indexed segment's slots are scored from its own vectors.
+    fn ivf_rerank(&self) -> bool {
+        #[cfg(feature = "faiss-ivf")]
+        {
+            self.ivf_rerank
+        }
+        #[cfg(not(feature = "faiss-ivf"))]
+        {
+            false
+        }
     }
 
     pub fn info(&self) -> &SetInfo {
@@ -862,6 +960,17 @@ impl SegmentSet {
     pub(crate) fn links(&self) -> &[Vec<Link>] {
         &self.links
     }
+}
+
+/// A vectorless segment whose index cannot be used, and `why`.
+fn no_index(segment: &Segment, why: String) -> SemanticSearchError {
+    VectorStoreError::OpenFailed {
+        reason: format!(
+            "segment {} keeps its vectors in its IVF index, and it cannot be searched: {why}",
+            segment.path().display()
+        ),
+    }
+    .into()
 }
 
 fn nothing_installed(dir: &Path) -> SemanticSearchError {

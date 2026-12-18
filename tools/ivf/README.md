@@ -66,6 +66,15 @@ CODEC_PARAMS hashes to the header's digest. After writing, the file is read back
 client reads it and must hold every slot exactly once, ids ascending in every list. The
 index is written as `.partial` and renamed only then; the JSON likewise.
 
+## After the build
+
+`otzaria-semantic-search ivf-runs --segment X.oxv --index X.ivf.faiss --out X.ivf.runs`
+writes the runs table (version 2: each book's runs and each slot's list) the client needs
+beside the index. `otzaria-semantic-search strip-vectors --segment X.oxv --out-dir D`
+writes the segment's **vectorless** form — no VECTORS, its vectors the index's codes alone
+(`docs/ARTIFACT_CONTRACT.md` §3.7) — as `Y.oxv`, with `Y.ivf.faiss` (a hard link) and its own
+`Y.ivf.runs`. This tool refuses a vectorless segment: an index is built from the full one.
+
 ## `<id>.ivf.json`
 
 The faiss version, d, nlist, nprobe, ntotal, qtype, by_residual, the vector source (with the

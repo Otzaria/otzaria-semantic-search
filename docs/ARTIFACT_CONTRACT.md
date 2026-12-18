@@ -135,7 +135,7 @@ worker אחר, חבילת passage אחרת, שה־provenance שלהן אינו �
 | 0 | 8 | magic `OXVSEG\r\n` |
 | 8 | 4 | `format_version` = 2, או 3 למפתחות של 8 בתים |
 | 12 | 4 | אורך ה־header = 4096 |
-| 16 | 4 | flags: `BASE` 1, `DELTA` 2, `COMPACTED` 4 — בדיוק אחד; `HAS_FOREIGN` 8, `HAS_TOMBSTONES` 16 |
+| 16 | 4 | flags: `BASE` 1, `DELTA` 2, `COMPACTED` 4 — בדיוק אחד; `HAS_FOREIGN` 8, `HAS_TOMBSTONES` 16, `VECTORLESS` 64 (§3.7; 32 שמור ל־`SLIM_OCCURRENCES`) |
 | 20 | 2 | `dim` |
 | 22 | 2 | `codec_id` — §3.5 |
 | 24 | 4 | גודל block = 1 MiB |
@@ -176,6 +176,7 @@ worker אחר, חבילת passage אחרת, שה־provenance שלהן אינו �
 | 0x0014 | `SLOT_WINDOWS` | `u8` לכל slot: מספר החלון הקטן ביותר מבין הרשומות של המפתח שלו, 0 לחלון הראשון של שורה — §3.4 | 64, blocksummed, critical |
 | 0x0024 | `OCCURRENCES` | `{key [16], book u32, hint u32, anchor [16], window u8, reserved [3]}` (44 בתים; בגרסה 3 `key [8]` ו־`anchor [8]`, 28 בתים, והבית השמור הראשון הוא role: 0, או 1 = alias); snapshots מלאים לפי מפתח, ממוינים לפי `(key, book, hint, anchor, window)` | 64, blocksummed, critical |
 | 0x0004 | `BOOK_HASHES` | `u64` לכל ספר: `textHash` המלא של טקסט המקור; 0 אינו ידוע | 64, blocksummed, critical |
+| 0x0015 | `IVF_BINDING` | segment בלי וקטורים בלבד: אינדקס ה־IVF שמחזיק את הווקטורים שלו — §3.7. 72 בתים, לפני `BLOCK_CRCS` | 64, critical |
 | 0x0030 / 0x0031 | `TIER0_SIGN` / `TIER0_PQ` | שכבת סינון ראשונה עתידית; ancillary, לא מיוצר | — |
 
 `BookEntry`: `name_off u32`, `name_len u16`, `flags u16`, `slot_start u32`,
@@ -317,8 +318,67 @@ SHA-256(sectionₙ₋₁))[..16]`, כש־`header[0..4088]` הם הבתים שה�
 שניים. מזהה מעל `SLOT_KEYS` בלבד נתן לשתי דחיסות כאלה אותו שם, והשנייה כתבה על הקובץ של
 הראשונה בזמן ש־`PREVIOUS` עוד מנה אותו.
 
+**segment בלי וקטורים** (§3.7): `segment_id = SHA-256("oxv-vectorless-segment-id\n" ‖
+segment_id של ה־segment המלא ‖ SHA-256 של קובץ האינדקס)[..16]`. דטרמיניסטי, ושונה מזה של
+ה־segment המלא — שני קבצים שונים לעולם אינם חולקים שם — ואינדקס אחר של אותו segment (אימון
+אחר, טווחי SQ8 אחרים) נותן segment אחר.
+
 מי שקורא segment אינו מחשב את המזהה מחדש: התקנה בודקת את ה־SHA-256 של הקובץ מול ה־manifest
 ואת המזהה שב־header מול זה שב־manifest, ופתיחה — את המזהה שב־header מול זה שהדור מונה.
+
+### 3.7 segment בלי וקטורים
+
+segment עם הדגל `VECTORLESS` אינו מחזיק `VECTORS` ו־`VECTOR_SCALES`: הווקטורים שלו הם הקודים
+של 8 ביט באינדקס ה־IVF-SQ8 שלידו (`<id>.ivf.faiss`), וכל slot שלו מדורג דרך האינדקס. כל
+section אחר הוא בדיוק הבתים של ה־segment המלא שממנו נגזר, ו־`BLOCK_CRCS` מכסה את מה שנשאר.
+בספרייה האמיתית (11,532,847 slots) זה 501,508,944 בתים במקום 3,500,063,696 — 2.99 GB פחות
+להורדה; האינדקס עצמו נשאר 3.05 GB.
+
+`IVF_BINDING`, 72 בתים: `source_segment_id [16]` (ה־segment המלא), `index_len u64` (אורך
+קובץ האינדקס), `index_sha256 [32]`, `index_head_crc32 u32` — CRC-32 של הקובץ עד הרשימה
+הראשונה: ה־header, ה־centroids, טווחי ה־quantizer וגודלי הרשימות — `nlist u32`,
+`rotation_crc32 u32` ו־`flags u32` (ביט 0: האינדקס מחזיק וקטורים מסובבים, ו־`R` ב־`<id>.ivf.rot`,
+שה־CRC-32 של כל הקובץ שלו הוא `rotation_crc32`; ביט לא מוכר נדחה). הפתיחה בודקת את האורך,
+את `nlist`, את ה־CRC של הראש (4 MB, פחות ממילישנייה) ואת קובץ הסיבוב — נדרש כשהוא נקוב,
+ונדחה כשאינו — ומסרבת לאינדקס אחר;
+ה־SHA-256 המלא קושר את המזהה (§3.6). ה־codec נשאר ב־`CODEC_PARAMS` ובזהות, אבל segment כזה
+מותר רק ב־codec שהדירוג שלו הוא קוסינוס (`f32`, `rot192-i8i4`), כדי שהציונים שלו ייפגשו עם אלה
+של segments אחרים בסט.
+
+**איך slot בודד נמצא:** טבלת ה־runs שליד האינדקס (`<id>.ivf.runs`, גרסה 2) שומרת לכל slot את
+הרשימה שמחזיקה אותו (`u16`), ומקומו ברשימה נמצא בחיפוש בינארי על ה־ids שלה, שעולים — האינדקס
+נבנה בהוספת ה־slots לפי הסדר, ו־`ivf-runs` מסרב לאינדקס שאינו כזה. כך מדורגים slots שמסנן אוסף
+(יעדים של רשומות foreign מ־deltas מאוחרים), slots שהמארח נוקב בהם (`scan_with`,
+`score_slots_many`, `score_selected_slots_many`, `scan_selected`), ו־`decode_slot` מפענח את
+הקוד. אותו כלל חל על segment מלא שמחופש דרך האינדקס שלו: כל slot שלו מדורג בסקאלה של
+האינדקס, ושני segments — מלא ובלי וקטורים — מחזירים בדיוק אותן תוצאות. החריג הוא
+`SegmentSet::set_ivf_rerank(true)` (כבוי כברירת מחדל): segment **מלא** מדורג אז, בכל slot —
+המועמדים שה־IVF מחזיר, slots שמסנן אוסף או שהמארח נוקב בהם, ו־`decode_slot` — מתוך
+`VECTORS` שלו, כמו בסריקה המדויקת, והאינדקס רק בוחר מועמדים. segment בלי וקטורים מתעלם
+מ־rerank. ההחלטה גרה במקום אחד, `SlotRanker::new` (`ranks_through_index`). שאילתה מסובבת
+(`R·q`) במקום אחד, `IvfVectors::index_query`, ו־`decode` מחזיר בעזרת `Rᵀ`. הטבלה, שנפתחת ממופה,
+נבדקת בפתיחה: ה־CRC שלה, ה־CRC של ראש האינדקס, וכל רשימה נקובה בדיוק במספר ה־slots שהיא
+מחזיקה (10–16 ms ב־11.5M slots); היפוך ה־ids בפתיחה במקומה עלה 50–200 ms ו־92 MB בזיכרון.
+
+**מה מסרב:**
+
+- בנייה שקדמה לדגל קוראת את ה־flags ראשונים ומסרבת לקובץ ("unknown flags 0x41"); גם בלעדי זה
+  אין לו `VECTORS`, ו־`IVF_BINDING` קריטי.
+- הקורא מסרב ל־segment בלי וקטורים שיש בו `VECTORS` או `VECTOR_SCALES`, שאין בו
+  `IVF_BINDING` קריטי, או שה־codec שלו אינו מדרג בקוסינוס; ול־segment מלא עם `IVF_BINDING`.
+- סט שיש בו segment כזה אינו נפתח בלי אינדקס וטבלת runs תקינים לידו, ולא בבנייה בלי
+  `faiss-ivf` — שגיאה, לא סריקה בלי וקטורים. הוא מחופש דרך האינדקס גם כש־`set_use_ivf(false)`.
+- הסריקה המדויקת (`scan_segments`, `scan_many`) מסרבת לו ב־`SearchFailed`.
+- דחיסה מסרבת ב־`CommitFailed`: הווקטורים היו קודי SQ8 שמקודדים שוב — גרועים משניהם —
+  ב־segment בגודל המלא, בלי אינדקס לחפש בו, שרק הבנייה שעשתה את האינדקס יכולה לעשות.
+- שערי הבנייה (`verify_release`) בודקים את ה־segment המלא, ומסרבים לזה.
+
+**איך נוצר:** `otzaria-semantic-search strip-vectors --segment X.oxv --out-dir D` (או
+`ivf::strip::strip_beside`), כשהאינדקס `X.ivf.faiss` לידו, כותב ל־`D` את `Y.oxv`,
+`Y.ivf.runs`, ו־`Y.ivf.faiss` (ו־`Y.ivf.rot` לאינדקס מסובב) — hard links, או העתקים בין
+מערכות קבצים — וקורא את
+שלושתם בחזרה ובודק אותם יחד. דבר אינו מוחלף. ההתקנה עדיין אינה מעבירה את קבצי האינדקס עם
+ה־segment: הם מונחים לידו בשמו.
 
 ## 4. חוזה הזהות — שדה אחר שדה
 
@@ -611,7 +671,7 @@ slots מושווים למקורם; דור חדש מוחלף פנימה. כל blo
 עובר מתחת לכל scrub אחריו. segment שנכשל נפסל כמו ב־scrub, ושום דבר אינו נכתב. היא דורשת מקום פנוי של פי
 `min_free_space_factor` (1.15) מהסט החי. דחיסה של base v29 ו־delta v30 עם
 `refresh_hints` נותנת את ה־slots, המפתחות, ה־hints, ה־extras ובתי הווקטורים של base
-שנבנה מ־v30.
+שנבנה מ־v30. סט שיש בו segment בלי וקטורים (§3.7) אינו נדחס, ו־`CommitFailed` אומר למה.
 
 ### 5.7 פתיחה, טעינה מחדש
 

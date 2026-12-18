@@ -11,6 +11,9 @@
 //!
 //! Nothing is copied into the heap but the book table, so the vectors of an open set are
 //! file-backed pages the operating system can share and reclaim.
+//!
+//! A **vectorless** segment has no VECTORS: its vectors are the codes of the IVF index its
+//! [`IvfBinding`] names, and every slot of it is scored through that index.
 
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::{PackageCounts, PackageKind};
@@ -19,8 +22,9 @@ use crate::semantic::chunk_key::ChunkKey;
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::format::{
     foreign_len, key_len, le_u16, le_u32, occurrence_len, BookEntry, DirectoryEntry, Header,
-    SectionKind, BLOCK_SIZE, BOOK_ENTRY_LEN, EXTRA_LEN, HAS_EXTRAS, HEADER_CRC_OFFSET, HEADER_LEN,
-    HINT_MASK, MAGIC, READABLE_FORMATS, SECTION_ALIGN, VECTORS_ALIGN,
+    IvfBinding, SectionKind, BLOCK_SIZE, BOOK_ENTRY_LEN, EXTRA_LEN, FLAG_VECTORLESS, HAS_EXTRAS,
+    HEADER_CRC_OFFSET, HEADER_LEN, HINT_MASK, MAGIC, READABLE_FORMATS, SECTION_ALIGN,
+    VECTORS_ALIGN,
 };
 use memmap2::Mmap;
 use std::collections::HashMap;
@@ -53,7 +57,10 @@ pub struct Segment {
     books: Box<[SegmentBook]>,
     hints: Range<usize>,
     keys: Range<usize>,
-    vectors: Range<usize>,
+    /// VECTORS; `None` in a vectorless segment.
+    vectors: Option<Range<usize>>,
+    /// The index holding a vectorless segment's vectors.
+    binding: Option<IvfBinding>,
     /// VECTOR_SCALES, for a codec with a scale per vector.
     scales: Option<Range<usize>>,
     /// SLOT_WINDOWS, when the segment has it.
@@ -237,7 +244,30 @@ impl Segment {
         let crcs_entry = required(SectionKind::BlockCrcs)?;
         let hints_entry = required(SectionKind::SlotHints)?;
         let keys_entry = required(SectionKind::SlotKeys)?;
-        let vectors_entry = required(SectionKind::Vectors)?;
+        let vectorless = header.flags & FLAG_VECTORLESS != 0;
+        let vectors_entry = if vectorless {
+            for kind in [SectionKind::Vectors, SectionKind::VectorScales] {
+                if sections.contains_key(&kind) {
+                    return Err(format!("it is vectorless and carries {}", kind.name()));
+                }
+            }
+            None
+        } else {
+            Some(required(SectionKind::Vectors)?)
+        };
+        let binding = match (vectorless, sections.get(&SectionKind::IvfBinding)) {
+            (true, Some(entry)) if entry.is_critical() && !entry.is_blocksummed() => {
+                Some(IvfBinding::decode(&map[range(entry)]))
+            }
+            (true, Some(_)) => {
+                return Err("IVF_BINDING must be critical and carry its own CRC".to_string())
+            }
+            (true, None) => return Err("it is vectorless and names no IVF index".to_string()),
+            (false, Some(_)) => {
+                return Err("it carries its vectors and an IVF_BINDING besides".to_string())
+            }
+            (false, None) => None,
+        };
         let extras_entry = optional(SectionKind::Extras, header.extra_count)?;
         let by_slot_entry = optional(SectionKind::ExtrasBySlot, header.extra_count)?;
         let foreign_entry = optional(SectionKind::Foreign, header.foreign_count)?;
@@ -251,7 +281,6 @@ impl Segment {
             ),
             (&hints_entry, SectionKind::SlotHints, header.slot_count),
             (&keys_entry, SectionKind::SlotKeys, header.slot_count),
-            (&vectors_entry, SectionKind::Vectors, header.slot_count),
             (&extras_entry, SectionKind::Extras, header.extra_count),
             (
                 &by_slot_entry,
@@ -273,6 +302,19 @@ impl Segment {
                 ));
             }
         }
+        if let Some(entry) = &vectors_entry {
+            if entry.elem_count != header.slot_count {
+                return Err(format!(
+                    "VECTORS holds {} element(s), and the header counts {}",
+                    entry.elem_count, header.slot_count
+                ));
+            }
+        }
+        if binding.is_some_and(|binding| {
+            binding.nlist == 0 || binding.flags & !super::format::BINDING_ROTATED != 0
+        }) {
+            return Err("its IVF_BINDING names an index of no lists, or unknown flags".to_string());
+        }
         if header.slot_count > u64::from(u32::MAX)
             || header.extra_count > u64::from(u32::MAX)
             || header.foreign_count > u64::from(u32::MAX)
@@ -291,7 +333,15 @@ impl Segment {
         if codec.params_sha256() != header.codec_params_sha256 {
             return Err("its codec parameters are not the ones its header names".into());
         }
-        if vectors_entry.elem_size as usize != codec.bytes_per_vector() {
+        if vectorless && !codec.ranks_are_cosines() {
+            return Err(format!(
+                "it is vectorless, and its IVF index's cosines do not rank with codec {}'s scores",
+                codec.name()
+            ));
+        }
+        if let Some(vectors_entry) =
+            vectors_entry.filter(|entry| entry.elem_size as usize != codec.bytes_per_vector())
+        {
             return Err(format!(
                 "its vectors are {} bytes, and codec {} at width {} takes {}",
                 vectors_entry.elem_size,
@@ -301,7 +351,7 @@ impl Segment {
             ));
         }
         let scales_entry = match (
-            codec.has_vector_scales(),
+            codec.has_vector_scales() && !vectorless,
             sections.get(&SectionKind::VectorScales),
         ) {
             (true, Some(entry)) => {
@@ -402,7 +452,10 @@ impl Segment {
             SectionKind::SlotKeys,
             SectionKind::Vectors,
         ] {
-            if !sections[&kind].is_blocksummed() {
+            if sections
+                .get(&kind)
+                .is_some_and(|entry| !entry.is_blocksummed())
+            {
                 return Err(format!("{} is not covered by block CRCs", kind.name()));
             }
         }
@@ -471,7 +524,8 @@ impl Segment {
             books: books.into_boxed_slice(),
             hints: range(&hints_entry),
             keys: range(&keys_entry),
-            vectors: range(&vectors_entry),
+            vectors: vectors_entry.as_ref().map(range),
+            binding,
             scales: scales_entry.as_ref().map(range),
             windows: windows_entry.as_ref().map(range),
             occurrences: sections.get(&SectionKind::Occurrences).map(range),
@@ -593,6 +647,10 @@ impl Segment {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn header(&self) -> &Header {
+        &self.header
     }
 
     pub fn kind(&self) -> PackageKind {
@@ -731,10 +789,29 @@ impl Segment {
         le_u32(&self.map, self.hints.start + slot as usize * 4)
     }
 
+    /// Whether the segment holds its vectors: false for a vectorless one.
+    pub fn has_vectors(&self) -> bool {
+        self.vectors.is_some()
+    }
+
+    /// The IVF index a vectorless segment's vectors are in; `None` for a segment that holds
+    /// its own.
+    pub fn ivf_binding(&self) -> Option<&IvfBinding> {
+        self.binding.as_ref()
+    }
+
     /// The slot's encoded vector.
+    ///
+    /// # Panics
+    ///
+    /// For a vectorless segment ([`Self::has_vectors`]).
     pub fn vector(&self, slot: u32) -> &[u8] {
+        let vectors = self
+            .vectors
+            .as_ref()
+            .expect("a vectorless segment's vectors are read through its IVF index");
         let width = self.codec.bytes_per_vector();
-        let at = self.vectors.start + slot as usize * width;
+        let at = vectors.start + slot as usize * width;
         &self.map[at..at + width]
     }
 
@@ -814,9 +891,11 @@ impl Segment {
             .map(|windows| &self.map[windows.clone()])
     }
 
-    /// Every encoded vector, in slot order.
+    /// Every encoded vector, in slot order; none for a vectorless segment.
     pub fn vector_bytes(&self) -> &[u8] {
-        &self.map[self.vectors.clone()]
+        self.vectors
+            .as_ref()
+            .map_or(&[][..], |vectors| &self.map[vectors.clone()])
     }
 
     /// Extra record `index`: `(slot, hint)`.

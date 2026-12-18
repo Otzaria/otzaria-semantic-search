@@ -80,17 +80,22 @@ fn selected_slots_use_live_roles_before_top_k_at_every_codec() {
         };
         let found = scan_selected(
             &set,
+            &[],
+            &[],
             &query,
             &request,
             &selected,
             penalties,
             &CancellationToken::new(),
+            false,
         )
         .unwrap();
         assert_eq!(found[0].key, segment.key(2), "{}", segment.codec().name());
         assert_eq!(found[0].window, 0);
         let found = scan_selected(
             &set,
+            &[],
+            &[],
             &query,
             &request,
             &selected,
@@ -99,6 +104,7 @@ fn selected_slots_use_live_roles_before_top_k_at_every_codec() {
                 ..penalties
             },
             &CancellationToken::new(),
+            false,
         )
         .unwrap();
         assert_eq!(found[0].key, segment.key(1));
@@ -113,6 +119,8 @@ fn selected_slots_use_live_roles_before_top_k_at_every_codec() {
         repeated.extend(selected.iter().rev());
         let all = scan_selected(
             &set,
+            &[],
+            &[],
             &query,
             &ScanRequest {
                 top_k: 10,
@@ -121,6 +129,7 @@ fn selected_slots_use_live_roles_before_top_k_at_every_codec() {
             &repeated,
             penalties,
             &CancellationToken::new(),
+            false,
         )
         .unwrap();
         assert_eq!(all.len(), 3, "duplicate selections do not spend top-k");
@@ -135,11 +144,14 @@ fn selected_slots_use_live_roles_before_top_k_at_every_codec() {
         for same_key in [vec![selected[0], primary], vec![primary, selected[0]]] {
             let found = scan_selected(
                 &set,
+                &[],
+                &[],
                 &query,
                 &request,
                 &same_key,
                 penalties,
                 &CancellationToken::new(),
+                false,
             )
             .unwrap();
             assert_eq!(found.len(), 1);
@@ -217,11 +229,14 @@ fn selected_slots_ignore_stale_deleted_and_missing_positions() {
     };
     let found = scan_selected(
         &set,
+        &[],
+        &[],
         &query,
         &request,
         &selected,
         penalties,
         &CancellationToken::new(),
+        false,
     )
     .unwrap();
     assert_eq!(found.len(), 1);
@@ -229,11 +244,14 @@ fn selected_slots_ignore_stale_deleted_and_missing_positions() {
     selected.clear();
     assert!(scan_selected(
         &set,
+        &[],
+        &[],
         &query,
         &request,
         &selected,
         penalties,
-        &CancellationToken::new()
+        &CancellationToken::new(),
+        false
     )
     .unwrap()
     .is_empty());
@@ -263,6 +281,8 @@ fn selected_slots_stop_during_scoring_without_returning_partial_hits() {
     let (result, seen) = probe::cancelling_at(&token, SCAN_CHECK_INTERVAL, || {
         scan_selected(
             &set,
+            &[],
+            &[],
             &query,
             &ScanRequest {
                 top_k: 10,
@@ -276,6 +296,7 @@ fn selected_slots_stop_during_scoring_without_returning_partial_hits() {
                 alias: 0.02,
             },
             &token,
+            false,
         )
     });
     assert!(matches!(result, Err(VectorStoreError::Cancelled)));
@@ -1787,12 +1808,14 @@ fn direct_slot_scores_match_the_full_scan_across_codecs_and_segments() {
             };
             let rows = score_slots_many(
                 &set,
+                &[],
                 codec,
                 &duplicates,
                 &queries,
                 &slots,
                 window_penalty,
                 &cancel,
+                false,
             )
             .unwrap();
             for (query, row) in queries.iter().zip(rows) {

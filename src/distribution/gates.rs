@@ -138,6 +138,11 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
         ));
     }
     let segment = Segment::open(&dir.join(SEGMENT_FILE))?;
+    if !segment.has_vectors() {
+        return Err(malformed(
+            "the release's segment is vectorless; the gates check the segment it was stripped from",
+        ));
+    }
     // The threshold the release's own ledger records its aliases at.
     let alias_threshold = Ledger::open(dir, Some(manifest.to_library_version))
         .ok()

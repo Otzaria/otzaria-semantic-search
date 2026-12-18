@@ -2,7 +2,9 @@ use super::*;
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
 use crate::semantic::ivf::faiss::{write_test_index, write_test_index_trained_on};
+use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
+use crate::semantic::ivf::vectors::{rotation_path, sidecar_paths};
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::kernel::PreparedQuery;
 use crate::semantic::oxv::scan::{
@@ -11,6 +13,7 @@ use crate::semantic::oxv::scan::{
 use crate::semantic::oxv::testing::{random_books, spec, write_segment, Random, TempDir, TestBook};
 use crate::semantic::resolve::{BookSet, VectorHit};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 const DIM: usize = 16;
 const NLIST: usize = 8;
@@ -177,7 +180,34 @@ fn compare(
     };
     let cancel = CancellationToken::new();
     let exact = scan_with_penalties(&set, &prepared, &request, &[], penalties, &cancel).unwrap();
-    let via_ivf = scan_ivf(
+    (exact, ivf_hits(views, ivfs, query, books, top_k, rerank))
+}
+
+/// The hits through `ivfs` alone, reranked or not.
+fn ivf_hits(
+    views: &[ScanSegment<'_>],
+    ivfs: &[Option<&SegmentIvf>],
+    query: &[f32],
+    books: Option<&BookSet>,
+    top_k: usize,
+    rerank: bool,
+) -> Vec<VectorHit> {
+    let set = ScanSet {
+        segments: views,
+        reverse_links: &[],
+    };
+    let prepared = PreparedQuery::new(query, views[0].segment.codec()).unwrap();
+    let request = ScanRequest {
+        top_k,
+        books,
+        threads: 2,
+        window_penalty: PENALTY,
+    };
+    let penalties = ScanPenalties {
+        window: PENALTY,
+        alias: PENALTY,
+    };
+    scan_ivf(
         &set,
         ivfs,
         query,
@@ -185,11 +215,10 @@ fn compare(
         &request,
         &[],
         penalties,
-        &cancel,
+        &CancellationToken::new(),
         rerank,
     )
-    .unwrap();
-    (exact, via_ivf)
+    .unwrap()
 }
 
 /// A hit's slot, window and records: everything but its score.
@@ -548,4 +577,81 @@ fn a_slot_two_ways_admitted_fills_one_place() {
             }
         }
     }
+}
+
+/// A segment stripped of its vectors over a rotated index keeps the rotation beside it,
+/// names it, answers as the full segment through the same index, and decodes each slot
+/// back into the model's space through `Rᵀ`.
+#[test]
+fn a_rotated_index_holds_a_vectorless_segments_vectors() {
+    use crate::semantic::ivf::strip::strip_beside;
+    let dir = TempDir::new("ivf_segment_rotated_vectorless");
+    let (segment, ivf) = rotated_fixture(&dir);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let stripped = strip_beside(&segment, &out).unwrap();
+    let vectorless = Segment::open(&stripped.segment.path).unwrap();
+    let binding = vectorless.ivf_binding().unwrap();
+    assert!(binding.rotated());
+    assert_eq!(
+        stripped.rotation,
+        Some(rotation_path(&stripped.segment.path))
+    );
+    let stripped_ivf = SegmentIvf::open_beside(&vectorless).unwrap().unwrap();
+    assert!(stripped_ivf.rotated());
+
+    let few = books([1, 2, 3]);
+    for (seed, filter) in [(5, None), (6, Some(&few))] {
+        let query = Random(seed).unit(DIM);
+        let full = ivf_hits(
+            &[view(&segment)],
+            &[Some(&ivf)],
+            &query,
+            filter,
+            3_000,
+            false,
+        );
+        let alone = ivf_hits(
+            &[view(&vectorless)],
+            &[Some(&stripped_ivf)],
+            &query,
+            filter,
+            3_000,
+            false,
+        );
+        assert_eq!(full, alone);
+        // Rerank has nothing to rescore a vectorless segment from, and leaves it as it is.
+        let reranked = ivf_hits(
+            &[view(&vectorless)],
+            &[Some(&stripped_ivf)],
+            &query,
+            filter,
+            3_000,
+            true,
+        );
+        assert_eq!(reranked, alone);
+    }
+    let vectors = vectors_of(&segment);
+    let mut decoded = vec![0f32; DIM];
+    for slot in (0..segment.slot_count()).step_by(997) {
+        stripped_ivf.vectors().decode(slot, &mut decoded).unwrap();
+        let original = &vectors[slot as usize * DIM..(slot as usize + 1) * DIM];
+        let cosine: f32 = decoded.iter().zip(original).map(|(a, b)| a * b).sum();
+        assert!(cosine > 0.98, "slot {slot}: {cosine}");
+    }
+
+    // Without the rotation it names, or beside another, it does not open.
+    let rot = stripped.rotation.unwrap();
+    let held = rot.with_extension("held");
+    drop(stripped_ivf);
+    std::fs::rename(&rot, &held).unwrap();
+    let error = SegmentIvf::open_beside(&vectorless)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("names one"), "{error}");
+    let mut other = std::fs::read(&held).unwrap();
+    let last = other.len() - 1;
+    other[last] ^= 1;
+    std::fs::write(&rot, other).unwrap();
+    assert!(SegmentIvf::open_beside(&vectorless).is_err());
 }
