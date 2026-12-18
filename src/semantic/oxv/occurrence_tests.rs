@@ -6,7 +6,7 @@ use super::format::{
 };
 use super::occurrence::Occurrence;
 use super::reader::Segment;
-use super::testing::{key, spec, TempDir};
+use super::testing::{key, reseal, spec, TempDir};
 use super::writer::SegmentBuilder;
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
@@ -395,35 +395,97 @@ fn occurrence_snapshots_must_be_critical_and_block_checked() {
     }
 }
 
-#[test]
-fn occurrence_reader_rejects_invalid_location_role_order_and_reserved_bytes() {
-    for damage in ["book", "hint", "anchor", "order", "reserved"] {
-        let dir = TempDir::new("occurrence_snapshot_bad_record");
-        let path = dir.join("base.oxv");
-        let records = write_snapshot(&path);
-        let mut bytes = std::fs::read(&path).unwrap();
-        let section = entry(&Header::decode(&bytes).unwrap());
-        let at = section.offset as usize;
-        let anchor = records
-            .iter()
-            .position(|record| record.window == 0)
-            .unwrap();
-        match damage {
-            "book" => bytes[at + 16..at + 20].copy_from_slice(&99u32.to_le_bytes()),
-            "hint" => bytes[at + 20..at + 24].copy_from_slice(&(HINT_MASK + 1).to_le_bytes()),
-            "anchor" => bytes[at + anchor * 44 + 24] ^= 1,
-            "order" => {
-                let first = bytes[at..at + 44].to_vec();
-                bytes[at + 44..at + 88].copy_from_slice(&first);
-            }
-            "reserved" => bytes[at + 41] = 1,
-            _ => unreachable!(),
+/// Write [`write_snapshot`], apply `damage` to its occurrence rows under block CRCs that
+/// match them, and open it: open reads no row.
+fn damaged_snapshot(dir: &TempDir, damage: &str) -> (Segment, Vec<Occurrence>) {
+    let path = dir.join(&format!("{damage}.oxv"));
+    let records = write_snapshot(&path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let section = entry(&Header::decode(&bytes).unwrap());
+    let at = section.offset as usize;
+    let row = |window: u8| at + records.iter().position(|r| r.window == window).unwrap() * 44;
+    match damage {
+        "book" => bytes[row(1) + 16..row(1) + 20].copy_from_slice(&99u32.to_le_bytes()),
+        "hint" => bytes[row(1) + 20..row(1) + 24].copy_from_slice(&(HINT_MASK + 1).to_le_bytes()),
+        "anchor" => bytes[row(0) + 24] ^= 1,
+        "order" => {
+            let first = bytes[at..at + 44].to_vec();
+            bytes[at + 44..at + 88].copy_from_slice(&first);
         }
-        std::fs::write(&path, bytes).unwrap();
-        let reason = rejection(&path);
-        assert!(
-            reason.to_lowercase().contains("occurrence"),
-            "{damage}: {reason}"
+        "reserved" => bytes[at + 41] = 1,
+        _ => unreachable!(),
+    }
+    reseal(&mut bytes);
+    std::fs::write(&path, bytes).unwrap();
+    (Segment::open(&path).unwrap(), records)
+}
+
+#[test]
+fn occurrence_verification_rejects_invalid_location_role_order_and_reserved_bytes() {
+    let dir = TempDir::new("occurrence_snapshot_bad_record");
+    for (damage, expected) in [
+        ("book", "invalid book or hint"),
+        ("hint", "invalid book or hint"),
+        ("anchor", "own anchor"),
+        ("order", "ascend strictly"),
+        ("reserved", "nonzero reserved bytes"),
+    ] {
+        let (segment, _) = damaged_snapshot(&dir, damage);
+        match segment.verify_blocks(&CancellationToken::new(), |_| {}) {
+            Err(VectorStoreError::Corrupted { reason }) => {
+                assert!(reason.contains(expected), "{damage}: {reason}")
+            }
+            other => panic!("{damage}: the damaged snapshot was verified: {other:?}"),
+        }
+    }
+}
+
+/// An open leaves occurrence rows unread; one naming a book or hint the segment lacks is
+/// skipped by every reader, and a key left without rows falls back to its stored record.
+#[test]
+fn an_unverified_occurrence_with_a_bad_book_or_hint_is_skipped() {
+    use super::kernel::PreparedQuery;
+    use super::scan::{scan, ScanRequest, ScanSegment, ScanSet};
+    use crate::semantic::resolve::BookSet;
+    let dir = TempDir::new("occurrence_snapshot_unverified");
+    for damage in ["book", "hint"] {
+        let (segment, records) = damaged_snapshot(&dir, damage);
+        let views = [ScanSegment {
+            segment: &segment,
+            deleted: &[],
+            links: &[],
+        }];
+        let set = ScanSet {
+            segments: &views,
+            reverse_links: &[],
+        };
+        let a: BookSet = ["a"].into_iter().collect();
+        for books in [None, Some(&a)] {
+            for query in [[1.0, 0.0], [0.0, 1.0]] {
+                let query = PreparedQuery::new(&query, segment.codec()).unwrap();
+                let request = ScanRequest {
+                    top_k: 10,
+                    books,
+                    threads: 1,
+                    window_penalty: 0.04,
+                };
+                let hits = scan(&set, &query, &request, &CancellationToken::new()).unwrap();
+                assert_eq!(hits.len(), 2, "{damage}");
+                assert!(hits
+                    .iter()
+                    .all(|hit| hit.records.iter().all(|r| r.book.as_ref() == "a")));
+            }
+        }
+        let inner = records.iter().find(|r| r.window == 1).unwrap();
+        let first = records.iter().find(|r| r.window == 0).unwrap();
+        assert_eq!(segment.occurrences().collect::<Vec<_>>(), [*first]);
+        assert!(segment.key_occurrences(inner.key).is_none(), "{damage}");
+        assert_eq!(
+            segment
+                .key_occurrences(first.key)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [*first]
         );
     }
 }

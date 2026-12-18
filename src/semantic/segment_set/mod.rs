@@ -949,8 +949,8 @@ pub fn info(dir: &Path) -> Result<Option<SetInfo>, SemanticSearchError> {
     .into())
 }
 
-/// Read every block of every segment of the live generation and check its CRC — the check
-/// opening leaves out, run on demand. A segment that fails is condemned by a verdict
+/// Read every block of every segment of the live generation and check its CRC, and every
+/// occurrence row — the checks opening leaves out, run on demand. A segment that fails is condemned by a verdict
 /// (`segments/<id>.corrupt`) naming the SHA-256 of the bytes that failed, so every later open
 /// and [`info()`] pass its generation over rather than serve it, until an install writes or
 /// verifies the segment again; and the scrub returns [`VectorStoreError::Corrupted`].
