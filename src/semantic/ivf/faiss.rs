@@ -460,5 +460,41 @@ impl Drop for Selector {
     }
 }
 
+/// Write an `IVF{nlist},SQ8` inner-product index over `vectors` (`dim` wide), ids = their
+/// positions, to `path`: what the build tool makes, for tests.
+#[cfg(test)]
+pub(crate) fn write_test_index(path: &Path, dim: usize, nlist: usize, vectors: &[f32]) {
+    let n = vectors.len() / dim;
+    let description = CString::new(format!("IVF{nlist},SQ8")).unwrap();
+    let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
+    let fname = path_cstring(path).unwrap();
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: every buffer is as long as the call is told; the index is freed below.
+    unsafe {
+        check(sys::faiss_index_factory(
+            &mut raw,
+            dim as c_int,
+            description.as_ptr(),
+            sys::METRIC_INNER_PRODUCT,
+        ))
+        .unwrap();
+        check(sys::faiss_Index_train(
+            raw,
+            n as sys::idx_t,
+            vectors.as_ptr(),
+        ))
+        .unwrap();
+        check(sys::faiss_Index_add_with_ids(
+            raw,
+            n as sys::idx_t,
+            vectors.as_ptr(),
+            ids.as_ptr(),
+        ))
+        .unwrap();
+        check(sys::faiss_write_index_fname(raw, fname.as_ptr())).unwrap();
+        sys::faiss_Index_free(raw);
+    }
+}
+
 #[cfg(test)]
 mod tests;

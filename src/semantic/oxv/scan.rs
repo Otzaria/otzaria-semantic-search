@@ -359,6 +359,164 @@ fn scan_all(
     }
 }
 
+/// How many candidates an IVF search asks for per hit wanted: a window penalty can push
+/// raw leaders out of the top `k`, so it is applied to more than `k` before they are cut.
+#[cfg(feature = "faiss-ivf")]
+const IVF_OVERSAMPLE: usize = 4;
+
+/// [`scan_with_penalties`] where some segments carry an IVF index (`ivfs`, one entry per
+/// segment): those are searched through it with the raw `query`, every other one is
+/// scanned, and both kinds of candidate meet in one top `k` after the same penalties.
+/// The IVF scores its 8-bit codes, not the segment's: its scores are cosines, so only a
+/// codec whose ranks are cosines too ([`QueryScorer::Rotated`], [`QueryScorer::Float`])
+/// can merge them; any other is scanned in full.
+#[cfg(feature = "faiss-ivf")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_ivf(
+    set: &ScanSet<'_>,
+    ivfs: &[Option<&crate::semantic::ivf::SegmentIvf>],
+    query: &[f32],
+    prepared: &PreparedQuery,
+    request: &ScanRequest<'_>,
+    also: &[SlotRef],
+    penalties: ScanPenalties,
+    cancel: &CancellationToken,
+) -> Result<Vec<VectorHit>, VectorStoreError> {
+    cancel.scan_checkpoint(0)?;
+    check_penalties(request, penalties)?;
+    if request.top_k == 0 {
+        return Ok(Vec::new());
+    }
+    check_dim(set, prepared)?;
+    let ivf = IvfScan {
+        set,
+        ivfs,
+        query,
+        request,
+        also,
+        penalties,
+        cancel,
+    };
+    match QueryScorer::new(prepared) {
+        QueryScorer::Rotated(scorer) => ivf.run(&scorer),
+        QueryScorer::Float(scorer) => ivf.run(&scorer),
+        _ => scan_all(set, prepared, request, also, penalties, cancel, None),
+    }
+}
+
+#[cfg(feature = "faiss-ivf")]
+struct IvfScan<'a, 's> {
+    set: &'a ScanSet<'s>,
+    ivfs: &'a [Option<&'a crate::semantic::ivf::SegmentIvf>],
+    query: &'a [f32],
+    request: &'a ScanRequest<'a>,
+    also: &'a [SlotRef],
+    penalties: ScanPenalties,
+    cancel: &'a CancellationToken,
+}
+
+#[cfg(feature = "faiss-ivf")]
+impl IvfScan<'_, '_> {
+    fn run<S: Scorer>(&self, scorer: &S) -> Result<Vec<VectorHit>, VectorStoreError> {
+        let (set, request, penalties) = (self.set, self.request, self.penalties);
+        let k = request.top_k;
+        let mut top = TopK::new(k);
+
+        // Scanned: segments with no index, and the single slots a filter gathers into an
+        // indexed one from elsewhere (an extra it also scores, or a later foreign record).
+        let mut work = Work::plan(set, request.books);
+        work.pieces.retain(|piece| {
+            self.ivfs[piece.seg as usize].is_none() || piece.end - piece.start == 1
+        });
+        work.total = work
+            .pieces
+            .iter()
+            .map(|piece| (piece.end - piece.start) as usize)
+            .sum();
+        if work.total > 0 {
+            let threads = request
+                .threads
+                .max(1)
+                .min(work.total.div_ceil(MIN_SLOTS_PER_THREAD).max(1));
+            let shares = work.split(threads);
+            let config = ScanConfig { request, penalties };
+            let found = run_shares(
+                set,
+                scorer,
+                config,
+                k.min(work.total),
+                &shares,
+                self.cancel,
+                None,
+            )?;
+            for candidate in found {
+                top.offer(
+                    candidate.rank,
+                    candidate.seg,
+                    candidate.slot,
+                    candidate.window,
+                    || candidate.key,
+                );
+            }
+        }
+
+        let wanted = k.saturating_mul(IVF_OVERSAMPLE).max(k + 64);
+        for (seg, ivf) in self.ivfs.iter().enumerate() {
+            let Some(ivf) = ivf else { continue };
+            self.cancel.check_scan_cancelled()?;
+            let view = &set.segments[seg];
+            let found = match request.books {
+                None => ivf.search(self.query, wanted)?,
+                Some(books) => {
+                    let admitted: Vec<usize> = view
+                        .segment
+                        .books()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, book)| books.contains(&book.name))
+                        .map(|(index, _)| index)
+                        .collect();
+                    if admitted.is_empty() {
+                        continue;
+                    }
+                    ivf.search_books(self.query, &admitted)?
+                }
+            };
+            let seg = seg as u16;
+            for (slot, score) in found {
+                if view.is_deleted(slot) {
+                    continue;
+                }
+                let mut rank = ordered(score);
+                if top.heap.len() == top.k && top.heap.peek().is_some_and(|worst| rank < worst.rank)
+                {
+                    continue;
+                }
+                let Some(window) = effective_role(set, seg, slot, request.books, penalties) else {
+                    continue;
+                };
+                let applied_penalty = penalty_for(window, penalties);
+                if applied_penalty != 0.0 {
+                    rank = ordered(unordered(rank) - applied_penalty);
+                }
+                top.offer(rank, seg, slot, window, || view.segment.key(slot));
+            }
+        }
+        self.cancel.check_scan_cancelled()?;
+        let found = best_of(top.heap.into_vec(), k);
+        let found = merge_also(
+            set,
+            scorer,
+            request,
+            penalties,
+            found,
+            self.also,
+            self.cancel,
+        )?;
+        Ok(hits(set, found, request, penalties, scorer))
+    }
+}
+
 fn check_penalties(
     request: &ScanRequest<'_>,
     penalties: ScanPenalties,

@@ -160,6 +160,12 @@ pub struct SegmentSet {
     reverse: Vec<ReverseLink>,
     duplicate_slots: DuplicateSlots,
     info: SetInfo,
+    /// Each segment's IVF index, when one sits beside it and opens.
+    #[cfg(feature = "faiss-ivf")]
+    ivf: Vec<Option<crate::semantic::ivf::SegmentIvf>>,
+    /// Off, every search scans: what a comparison with the exact scan needs.
+    #[cfg(feature = "faiss-ivf")]
+    use_ivf: bool,
 }
 
 impl std::fmt::Debug for SegmentSet {
@@ -338,6 +344,17 @@ impl SegmentSet {
             .map(|links| links.iter().filter(|link| link.target().is_none()).count() as u64)
             .collect();
         let info = info_of(&document, &dead, &unresolved, false);
+        // A damaged or foreign index costs speed, never results: its segment is scanned.
+        #[cfg(feature = "faiss-ivf")]
+        let ivf = segments
+            .iter()
+            .map(|segment| {
+                crate::semantic::ivf::SegmentIvf::open_beside(segment).unwrap_or_else(|error| {
+                    log::warn!("{}: IVF index not used: {error}", segment.path().display());
+                    None
+                })
+            })
+            .collect();
         Ok(Self {
             dir: dir.to_path_buf(),
             pointer: pointer.clone(),
@@ -348,6 +365,10 @@ impl SegmentSet {
             reverse,
             duplicate_slots: DuplicateSlots::default(),
             info,
+            #[cfg(feature = "faiss-ivf")]
+            ivf,
+            #[cfg(feature = "faiss-ivf")]
+            use_ivf: true,
         })
     }
 
@@ -410,7 +431,32 @@ impl SegmentSet {
             segments: &views,
             reverse_links: &self.reverse,
         };
+        #[cfg(feature = "faiss-ivf")]
+        if let Some(ivfs) = self.ivf_views() {
+            return scan::scan_ivf(
+                &set, &ivfs, query, &prepared, request, also, penalties, cancel,
+            );
+        }
         scan::scan_with_penalties(&set, &prepared, request, also, penalties, cancel)
+    }
+
+    /// Whether searches go through the segments' IVF indexes where they have one. On by
+    /// default; off, every search is the exact scan.
+    #[cfg(feature = "faiss-ivf")]
+    pub fn set_use_ivf(&mut self, on: bool) {
+        self.use_ivf = on;
+    }
+
+    /// How many segments have an IVF index open.
+    #[cfg(feature = "faiss-ivf")]
+    pub fn ivf_segments(&self) -> usize {
+        self.ivf.iter().filter(|ivf| ivf.is_some()).count()
+    }
+
+    #[cfg(feature = "faiss-ivf")]
+    fn ivf_views(&self) -> Option<Vec<Option<&crate::semantic::ivf::SegmentIvf>>> {
+        (self.use_ivf && self.ivf.iter().any(Option::is_some))
+            .then(|| self.ivf.iter().map(Option::as_ref).collect())
     }
 
     pub(crate) fn scan_selected(
@@ -458,6 +504,13 @@ impl SegmentSet {
         penalties: ScanPenalties,
         cancel: &CancellationToken,
     ) -> Result<Vec<Vec<VectorHit>>, VectorStoreError> {
+        #[cfg(feature = "faiss-ivf")]
+        if self.ivf_views().is_some() {
+            return queries
+                .iter()
+                .map(|query| self.scan_with_penalties(query, request, &[], penalties, cancel))
+                .collect();
+        }
         let prepared = scan::prepare_queries(queries, self.codec(), cancel)?;
         let views = self.scan_views();
         let set = ScanSet {

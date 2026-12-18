@@ -6,7 +6,8 @@
 //! * [`runs`] maps each book of the segment to its slots' runs inside the lists, so a
 //!   search filtered to a few books scans exactly those codes.
 //! * [`prefetch`] asks the OS for the pages a search is about to read.
-//! * `faiss` (feature `faiss-ivf`) is the linked library: open, search, filter.
+//! * `faiss` (feature `faiss-ivf`) is the linked library: open, search, filter; and
+//!   `SegmentIvf` puts the four together for one segment.
 
 pub mod layout;
 pub mod prefetch;
@@ -14,3 +15,8 @@ pub mod runs;
 
 #[cfg(feature = "faiss-ivf")]
 pub mod faiss;
+
+#[cfg(feature = "faiss-ivf")]
+mod segment;
+#[cfg(feature = "faiss-ivf")]
+pub use segment::{sidecar_paths, SegmentIvf, EXACT_FILTER_MAX, NPROBE};
