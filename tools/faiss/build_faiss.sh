@@ -136,9 +136,10 @@ src="$(cd "$src" && pwd)"
 
 # The binary must run on every CPU the rest of the crate does. On x86-64 FAISS's dynamic
 # dispatch compiles its AVX2 and AVX-512 kernels beside the generic ones and picks by the
-# CPU at run time; elsewhere nothing is baked in past the baseline (NEON on aarch64).
+# CPU at run time; elsewhere nothing is baked in past the baseline (NEON on aarch64). Not
+# with MSVC: built so, SQ8 searches die of an illegal instruction on a CPU without AVX-512.
 opt_level=generic
-[ "${target%%-*}" = x86_64 ] && opt_level=dd
+[ "${target%%-*}" = x86_64 ] && [ "$host_os" != windows ] && opt_level=dd
 
 cmake_args=(
   -DCMAKE_BUILD_TYPE=Release

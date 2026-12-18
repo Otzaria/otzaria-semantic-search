@@ -23,11 +23,14 @@ OTZARIA_FAISS_DIR_aarch64_apple_ios=~/opt/faiss-ios cargo build --target aarch64
 | LLVM (`openmp/`, sparse) | `llvmorg-23.1.8` | `8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3` | Apple |
 
 FAISS is built with the C API, without GPU, Metal, MKL, Python, tests or extras. On
-x86-64 it is built with `FAISS_OPT_LEVEL=dd`: its AVX2 and AVX-512 kernels are compiled
-beside the generic ones and chosen by the CPU at run time — SQ8 codes, scalar on a
-generic build, are several times faster with AVX2. Outside MSVC that build assumes
-SSE4.2 and POPCNT, which every x86-64 CPU since 2009–2011 has. Elsewhere it is
-`FAISS_OPT_LEVEL=generic`: nothing past the baseline (NEON on aarch64). The prefix gets `lib/` (FAISS, the C API, and the BLAS and
+x86-64 Linux, macOS and Android it is built with `FAISS_OPT_LEVEL=dd`: its AVX2 and
+AVX-512 kernels are compiled beside the generic ones and chosen by the CPU at run time.
+SQ8 codes, scalar on a generic build, then score about ten times faster on an AVX2 CPU
+(4.3 ms a search instead of 43 on the real library, two cores). That build assumes SSE4.2
+and POPCNT, which every x86-64 CPU since 2009–2011 has. Windows keeps
+`FAISS_OPT_LEVEL=generic`: built with MSVC, the dispatching library died of an illegal
+instruction in SQ8 searches on a CPU without AVX-512 (FAISS 1.16.1, Visual Studio 2022).
+Elsewhere it is generic too: nothing past the baseline (NEON on aarch64). The prefix gets `lib/` (FAISS, the C API, and the BLAS and
 OpenMP runtime the target links), the headers, `FAISS_VERSION`, and `TARGET`, the triple
 it was built for.
 
