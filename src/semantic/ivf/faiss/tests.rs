@@ -311,6 +311,22 @@ fn the_real_index_answers_as_python_faiss() {
         .collect();
     let reference: serde_json::Value =
         serde_json::from_slice(&std::fs::read(var("OTZARIA_IVF_REAL_REFERENCE")).unwrap()).unwrap();
+    if let Some(expected) = reference["list_sizes_sha256"].as_str() {
+        use sha2::{Digest, Sha256};
+        let layout = crate::semantic::ivf::layout::IvfLayout::open(Path::new(&var(
+            "OTZARIA_IVF_REAL_INDEX",
+        )))
+        .unwrap();
+        let mut sizes = Sha256::new();
+        for list in 0..layout.nlist() {
+            sizes.update((layout.list_len(list) as u64).to_le_bytes());
+        }
+        assert_eq!(
+            crate::semantic::versioning::hex(&sizes.finalize()),
+            expected,
+            "the reference was written for another index (its list sizes differ)"
+        );
+    }
     let k = reference["k"].as_u64().unwrap() as usize;
     let mut failures = Vec::new();
     for (nprobe, expected) in reference["nprobe"].as_object().unwrap() {

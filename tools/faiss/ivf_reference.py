@@ -9,6 +9,7 @@ at the FAISS version `build_faiss.sh` pins.
 """
 
 import argparse
+import hashlib
 import json
 
 import faiss
@@ -31,11 +32,14 @@ def main() -> None:
         raise SystemExit(f"{args.queries}: {queries.size} floats is not a multiple of d={index.d}")
     queries = queries.reshape(-1, index.d)
 
+    # Which index this is for: another build of the same segment answers otherwise.
+    sizes = np.array([ivf.invlists.list_size(i) for i in range(ivf.nlist)], dtype="<u8")
     result = {
         "faiss_version": faiss.__version__,
         "k": args.k,
         "dim": index.d,
         "queries": len(queries),
+        "list_sizes_sha256": hashlib.sha256(sizes.tobytes()).hexdigest(),
         "nprobe": {},
     }
     for nprobe in args.nprobe:
