@@ -61,6 +61,8 @@ Commands:
                                       of the updater's patch entries, in its manifest.
   model-checksum --model-file <path>  Validate a model and print the model_checksum an
                                       identity has to declare for it.
+  ivf-runs [options]                  Write a segment's runs table: where each book's
+                                      slots lie in its IVF index's lists.
 
 Options for 'search':
   --dir <path>       Directory holding semantic database (default: "./semantic_db")
@@ -195,6 +197,11 @@ Options for 'release-files':
   --files <path>             A file the release downloads as, in order; repeat
   --compression <name>       How they are compressed (default: zstd)
   --out <path>               The manifest to write, with its files
+
+Options for 'ivf-runs':
+  --segment <path>           The segment, X.oxv
+  --index <path>             Its IVF index, X.ivf.faiss, whose ids are the segment's slots
+  --out <path>               The runs table to write, X.ivf.runs; read back and checked
 
 Options for 'model-checksum':
   --model-file <path>        An .onnx graph, its tokenizer.json beside it. No other kind of
@@ -415,6 +422,7 @@ fn main() {
         "assemble" => run_assemble(&args),
         "release-files" => run_release_files(&args),
         "model-checksum" => run_model_checksum(&args),
+        "ivf-runs" => run_ivf_runs(&args),
         "help" | "-h" | "--help" => {
             print_usage();
         }
@@ -424,6 +432,39 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+/// Build, write and check a segment's IVF runs table (`semantic::ivf::runs`).
+fn run_ivf_runs(args: &[String]) {
+    use otzaria_semantic_search::semantic::ivf::layout::IvfLayout;
+    use otzaria_semantic_search::semantic::ivf::runs::{build_runs, Runs};
+    use otzaria_semantic_search::semantic::oxv::reader::Segment;
+
+    let segment = Segment::open(Path::new(&require_arg(args, "--segment")))
+        .unwrap_or_else(|error| exit_with("Could not open the segment", error));
+    let layout = IvfLayout::open(Path::new(&require_arg(args, "--index")))
+        .unwrap_or_else(|error| exit_with("Could not open the IVF index", error));
+    let out = PathBuf::from(require_arg(args, "--out"));
+    let started = std::time::Instant::now();
+    let runs = build_runs(&layout, &segment)
+        .unwrap_or_else(|error| exit_with("The runs table could not be built", error));
+    let built = started.elapsed();
+    runs.write(&out)
+        .unwrap_or_else(|error| exit_with("The runs table could not be written", error));
+    Runs::open(&out, &layout, &segment)
+        .unwrap_or_else(|error| exit_with("The runs table did not read back", error));
+    let size = std::fs::metadata(&out).map_or(0, |meta| meta.len());
+    println!("=== IVF runs table ===");
+    println!("Segment:  {}", segment.path().display());
+    println!(
+        "Index:    {} ({} lists, {} vectors)",
+        layout.path().display(),
+        layout.nlist(),
+        layout.ntotal()
+    );
+    println!("Books:    {}", runs.book_count());
+    println!("Runs:     {} (built in {built:.2?})", runs.run_count());
+    println!("Written:  {} ({size} bytes, checked)", out.display());
 }
 
 /// Validate a model the way `build` and the runtime will, and print what an identity has
