@@ -16,6 +16,11 @@
 //! is scored as the scan scores, and the best `k` of them are merged into its hits — beside
 //! them, never in their place.
 //!
+//! A segment searched through its IVF index ([`scan_ivf`]) has every slot scored on the
+//! index's scale: those the index returns, and single slots — gathered by a filter, named
+//! by a host — through [`IvfVectors`], never from VECTORS. A vectorless segment has no
+//! other way to be scored, and the exact scan refuses one.
+//!
 //! The ranking is a total order — score, then key, then where the slot is — computed in
 //! integers (the `kernel` module), so the same vectors give the same hits in the same order on
 //! every CPU, at any thread count and in any segment layout. A cancelled token is noticed at
@@ -24,6 +29,7 @@
 use crate::cancellation::{CancellationToken, SCAN_CHECK_INTERVAL};
 use crate::errors::VectorStoreError;
 use crate::semantic::chunk_key::ChunkKey;
+use crate::semantic::ivf::vectors::{IvfVectors, SlotScorer};
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::kernel::{
     dot_f32, ordered, select, select_nibbles, unordered, DotKernel, NibbleKernel, PreparedQuery,
@@ -324,6 +330,7 @@ fn scan_all(
         return Ok(Vec::new());
     }
     check_dim(set, query)?;
+    check_vectors(set, |_| false)?;
     let work = Work::plan(set, request.books);
     // No more candidates than there are slots to visit, so a `top_k` sized for "all of
     // them" allocates for what exists.
@@ -335,26 +342,34 @@ fn scan_all(
     let shares = work.split(threads);
     let config = ScanConfig { request, penalties };
 
+    #[allow(clippy::too_many_arguments)]
+    fn finish<S: Scorer>(
+        set: &ScanSet<'_>,
+        scorer: &S,
+        config: ScanConfig<'_, '_>,
+        top_k: usize,
+        shares: &[Vec<Piece>],
+        also: &[SlotRef],
+        cancel: &CancellationToken,
+        progress: Option<&[AtomicUsize]>,
+    ) -> Result<Vec<VectorHit>, VectorStoreError> {
+        let found = run_shares(set, scorer, config, top_k, shares, cancel, progress)?;
+        let ranker = SlotRanker::exact(set, scorer);
+        let found = merge_also(&ranker, config, found, also, cancel)?;
+        Ok(hits(set, found, config.request, config.penalties, scorer))
+    }
     match QueryScorer::new(query) {
         QueryScorer::Int8(scorer) => {
-            let found = run_shares(set, &scorer, config, top_k, &shares, cancel, progress)?;
-            let found = merge_also(set, &scorer, request, penalties, found, also, cancel)?;
-            Ok(hits(set, found, request, penalties, &scorer))
+            finish(set, &scorer, config, top_k, &shares, also, cancel, progress)
         }
         QueryScorer::Int8PerVector(scorer) => {
-            let found = run_shares(set, &scorer, config, top_k, &shares, cancel, progress)?;
-            let found = merge_also(set, &scorer, request, penalties, found, also, cancel)?;
-            Ok(hits(set, found, request, penalties, &scorer))
+            finish(set, &scorer, config, top_k, &shares, also, cancel, progress)
         }
         QueryScorer::Rotated(scorer) => {
-            let found = run_shares(set, &scorer, config, top_k, &shares, cancel, progress)?;
-            let found = merge_also(set, &scorer, request, penalties, found, also, cancel)?;
-            Ok(hits(set, found, request, penalties, &scorer))
+            finish(set, &scorer, config, top_k, &shares, also, cancel, progress)
         }
         QueryScorer::Float(scorer) => {
-            let found = run_shares(set, &scorer, config, top_k, &shares, cancel, progress)?;
-            let found = merge_also(set, &scorer, request, penalties, found, also, cancel)?;
-            Ok(hits(set, found, request, penalties, &scorer))
+            finish(set, &scorer, config, top_k, &shares, also, cancel, progress)
         }
     }
 }
@@ -369,7 +384,11 @@ const IVF_OVERSAMPLE: usize = 4;
 /// scanned, and both kinds of candidate meet in one top `k` after the same penalties.
 /// The IVF scores its 8-bit codes, not the segment's: its scores are cosines, so only a
 /// codec whose ranks are cosines too ([`QueryScorer::Rotated`], [`QueryScorer::Float`])
-/// can merge them; any other is scanned in full.
+/// can merge them; any other is scanned in full — which a vectorless segment refuses.
+///
+/// Every slot of an indexed segment is scored through its index: under a filter, the
+/// slots its books' runs cover — primary and extra — and, one by one, those foreign
+/// records of later segments resolve to; and the slots of `also`.
 #[cfg(feature = "faiss-ivf")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_ivf(
@@ -388,6 +407,7 @@ pub(crate) fn scan_ivf(
         return Ok(Vec::new());
     }
     check_dim(set, prepared)?;
+    check_vectors(set, |seg| ivfs.get(seg).is_some_and(Option::is_some))?;
     let ivf = IvfScan {
         set,
         ivfs,
@@ -422,12 +442,17 @@ impl IvfScan<'_, '_> {
         let k = request.top_k;
         let mut top = TopK::new(k);
 
-        // Scanned: segments with no index, and the single slots a filter gathers into an
-        // indexed one from elsewhere (an extra it also scores, or a later foreign record).
+        let indexed = |seg: u16| self.ivfs[seg as usize].is_some();
+        let ranker = SlotRanker::new(
+            set,
+            scorer,
+            self.ivfs.iter().map(|ivf| ivf.map(|ivf| ivf.vectors())),
+            self.query,
+        )?;
+
+        // Scanned: segments with no index.
         let mut work = Work::plan(set, request.books);
-        work.pieces.retain(|piece| {
-            self.ivfs[piece.seg as usize].is_none() || piece.end - piece.start == 1
-        });
+        work.pieces.retain(|piece| !indexed(piece.seg));
         work.total = work
             .pieces
             .iter()
@@ -460,6 +485,27 @@ impl IvfScan<'_, '_> {
             }
         }
 
+        // Gathered into an indexed segment: the slots later foreign records of admitted
+        // books resolve to, outside its admitted books — scored one by one, and passed
+        // over below should the index return one.
+        let gathered: HashSet<(u16, u32)> = request
+            .books
+            .map(|books| foreign_targets(set, books, indexed))
+            .unwrap_or_default();
+        let mut sorted: Vec<(u16, u32)> = gathered.iter().copied().collect();
+        sorted.sort_unstable();
+        for (visited, (seg, slot)) in sorted.into_iter().enumerate() {
+            if visited.is_multiple_of(SCAN_CHECK_INTERVAL) {
+                self.cancel.scan_checkpoint(visited)?;
+            }
+            let view = &set.segments[seg as usize];
+            if view.is_deleted(slot) {
+                continue;
+            }
+            let rank = ranker.rank(seg, slot)?;
+            self.offer(&mut top, seg, slot, rank);
+        }
+
         let wanted = k.saturating_mul(IVF_OVERSAMPLE).max(k + 64);
         for (seg, ivf) in self.ivfs.iter().enumerate() {
             let Some(ivf) = ivf else { continue };
@@ -484,36 +530,162 @@ impl IvfScan<'_, '_> {
             };
             let seg = seg as u16;
             for (slot, score) in found {
-                if view.is_deleted(slot) {
+                if view.is_deleted(slot) || gathered.contains(&(seg, slot)) {
                     continue;
                 }
-                let mut rank = ordered(score);
-                if top.heap.len() == top.k && top.heap.peek().is_some_and(|worst| rank < worst.rank)
-                {
-                    continue;
-                }
-                let Some(window) = effective_role(set, seg, slot, request.books, penalties) else {
-                    continue;
-                };
-                let applied_penalty = penalty_for(window, penalties);
-                if applied_penalty != 0.0 {
-                    rank = ordered(unordered(rank) - applied_penalty);
-                }
-                top.offer(rank, seg, slot, window, || view.segment.key(slot));
+                self.offer(&mut top, seg, slot, ordered(score));
             }
         }
         self.cancel.check_scan_cancelled()?;
         let found = best_of(top.heap.into_vec(), k);
-        let found = merge_also(
+        let config = ScanConfig { request, penalties };
+        let found = merge_also(&ranker, config, found, self.also, self.cancel)?;
+        Ok(hits(set, found, request, penalties, scorer))
+    }
+
+    /// An indexed slot's rank, its role's penalty taken off, into `top`.
+    fn offer(&self, top: &mut TopK, seg: u16, slot: u32, mut rank: i32) {
+        if top.heap.len() == top.k && top.heap.peek().is_some_and(|worst| rank < worst.rank) {
+            return;
+        }
+        let Some(window) = effective_role(self.set, seg, slot, self.request.books, self.penalties)
+        else {
+            return;
+        };
+        let applied_penalty = penalty_for(window, self.penalties);
+        if applied_penalty != 0.0 {
+            rank = ordered(unordered(rank) - applied_penalty);
+        }
+        let segment = self.set.segments[seg as usize].segment;
+        top.offer(rank, seg, slot, window, || segment.key(slot));
+    }
+}
+
+/// The slots foreign records of `books` resolve to in segments `wanted` picks, other than
+/// those whose own book `books` admits.
+#[cfg(feature = "faiss-ivf")]
+fn foreign_targets(
+    set: &ScanSet<'_>,
+    books: &BookSet,
+    wanted: impl Fn(u16) -> bool,
+) -> HashSet<(u16, u32)> {
+    let mut out = HashSet::new();
+    for view in set.segments {
+        for book in view.segment.books() {
+            if book.foreign.is_empty() || !books.contains(&book.name) {
+                continue;
+            }
+            for foreign in book.foreign.clone() {
+                let Some((seg, slot)) = view.links.get(foreign as usize).and_then(Link::target)
+                else {
+                    continue;
+                };
+                let Some(target) = set.segments.get(seg as usize) else {
+                    continue;
+                };
+                if !wanted(seg) || slot >= target.segment.slot_count() {
+                    continue;
+                }
+                let own = &target.segment.books()[target.segment.book_of_slot(slot)];
+                if !books.contains(&own.name) {
+                    out.insert((seg, slot));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Ranks single slots as a search ranks them: through the segment's IVF index where it is
+/// searched through one, from VECTORS elsewhere.
+struct SlotRanker<'a, S> {
+    set: &'a ScanSet<'a>,
+    scorer: &'a S,
+    indexed: Vec<Option<SlotScorer<'a>>>,
+}
+
+impl<'a, S: Scorer> SlotRanker<'a, S> {
+    /// Every slot from VECTORS: the exact scan's ranking.
+    fn exact(set: &'a ScanSet<'a>, scorer: &'a S) -> Self {
+        Self {
             set,
             scorer,
-            request,
-            penalties,
-            found,
-            self.also,
-            self.cancel,
-        )?;
-        Ok(hits(set, found, request, penalties, scorer))
+            indexed: Vec::new(),
+        }
+    }
+
+    /// The segments with an entry in `indexes` through it, with the raw `query`. A codec
+    /// whose ranks are not cosines keeps to VECTORS, which a vectorless segment has not.
+    ///
+    /// # Errors
+    ///
+    /// For a vectorless segment with no index, or one of a codec whose ranks are not
+    /// cosines; for a query not of an index's width.
+    fn new(
+        set: &'a ScanSet<'a>,
+        scorer: &'a S,
+        indexes: impl IntoIterator<Item = Option<&'a IvfVectors>>,
+        query: &[f32],
+    ) -> Result<Self, VectorStoreError> {
+        let mut indexes = indexes.into_iter();
+        let indexed = set
+            .segments
+            .iter()
+            .map(|view| match indexes.next().flatten() {
+                Some(index) if S::COSINES => index.scorer(query).map(Some),
+                _ if !view.segment.has_vectors() => Err(vectorless(view.segment)),
+                _ => Ok(None),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            set,
+            scorer,
+            indexed,
+        })
+    }
+
+    /// Slot `slot` of segment `seg`'s rank, before any penalty.
+    fn rank(&self, seg: u16, slot: u32) -> Result<i32, VectorStoreError> {
+        if let Some(Some(index)) = self.indexed.get(seg as usize) {
+            return Ok(ordered(index.score(slot)?));
+        }
+        let segment = self.set.segments[seg as usize].segment;
+        if !segment.has_vectors() {
+            return Err(vectorless(segment));
+        }
+        Ok(self.scorer.rank(
+            segment.vector(slot),
+            segment.vector_scale(slot).unwrap_or(1.0),
+        ))
+    }
+
+    fn scorer(&self) -> &'a S {
+        self.scorer
+    }
+}
+
+fn vectorless(segment: &Segment) -> VectorStoreError {
+    VectorStoreError::SearchFailed {
+        reason: format!(
+            "{} keeps its vectors in its IVF index, and is searched through it alone",
+            segment.path().display()
+        ),
+    }
+}
+
+/// Refuse a vectorless segment `indexed` does not pick: only its index scores it.
+fn check_vectors(
+    set: &ScanSet<'_>,
+    indexed: impl Fn(usize) -> bool,
+) -> Result<(), VectorStoreError> {
+    match set
+        .segments
+        .iter()
+        .enumerate()
+        .find(|(seg, view)| !view.segment.has_vectors() && !indexed(*seg))
+    {
+        Some((_, view)) => Err(vectorless(view.segment)),
+        None => Ok(()),
     }
 }
 
@@ -595,6 +767,7 @@ pub(crate) fn scan_many(
     for query in queries {
         check_dim(set, query)?;
     }
+    check_vectors(set, |_| false)?;
     let work = Work::plan(set, request.books);
     cancel.check_scan_cancelled()?;
     if work.total == 0 {
@@ -774,6 +947,9 @@ impl<'a> QueryScorer<'a> {
 /// How one codec turns a stored vector — and its own scale, for a codec with one — into a
 /// rank, and a rank back into a score.
 trait Scorer: Sync {
+    /// Whether a rank is the order of the vector's cosine with the query, as an IVF
+    /// index's scores are: see [`Codec::ranks_are_cosines`].
+    const COSINES: bool;
     fn rank(&self, vector: &[u8], scale: f32) -> i32;
     fn score(&self, rank: i32) -> f32;
     /// `rank` with `penalty` taken off the score it stands for, still an exact total order.
@@ -787,6 +963,8 @@ struct Int8<'a> {
 }
 
 impl Scorer for Int8<'_> {
+    const COSINES: bool = false;
+
     #[inline]
     fn rank(&self, vector: &[u8], _scale: f32) -> i32 {
         (self.kernel)(self.q16, vector)
@@ -810,6 +988,8 @@ struct Int8PerVector<'a> {
 }
 
 impl Scorer for Int8PerVector<'_> {
+    const COSINES: bool = false;
+
     #[inline]
     fn rank(&self, vector: &[u8], scale: f32) -> i32 {
         ordered((self.kernel)(self.q16, vector) as f32 * scale)
@@ -838,6 +1018,8 @@ struct Rotated<'a> {
 }
 
 impl Scorer for Rotated<'_> {
+    const COSINES: bool = true;
+
     #[inline]
     fn rank(&self, vector: &[u8], scale: f32) -> i32 {
         let (codes, packed) = vector.split_at(self.head.len());
@@ -860,6 +1042,8 @@ struct Float<'a> {
 }
 
 impl Scorer for Float<'_> {
+    const COSINES: bool = true;
+
     #[inline]
     fn rank(&self, vector: &[u8], _scale: f32) -> i32 {
         ordered(dot_f32(self.q, vector))
@@ -1085,15 +1269,14 @@ fn run_shares_many<S: Scorer>(
 /// `found` — the scan's winners, best first — with the slots of `also` it did not return
 /// merged in: each live slot holding its key, ranked as the scan ranks, the best `k` of them
 /// in the scan's order, once per key. Checked for cancellation as the scan is.
-fn merge_also(
-    set: &ScanSet<'_>,
-    scorer: &impl Scorer,
-    request: &ScanRequest<'_>,
-    penalties: ScanPenalties,
+fn merge_also<S: Scorer>(
+    ranker: &SlotRanker<'_, S>,
+    config: ScanConfig<'_, '_>,
     mut found: Vec<Candidate>,
     also: &[SlotRef],
     cancel: &CancellationToken,
 ) -> Result<Vec<Candidate>, VectorStoreError> {
+    let (set, request, penalties) = (ranker.set, config.request, config.penalties);
     let k = request.top_k;
     if also.is_empty() {
         return Ok(found);
@@ -1115,8 +1298,7 @@ fn merge_also(
         if !key.same_text(wanted.key) || returned.contains(&key) {
             continue;
         }
-        let scale = segment.segment.vector_scale(wanted.slot).unwrap_or(1.0);
-        let mut rank = scorer.rank(segment.segment.vector(wanted.slot), scale);
+        let mut rank = ranker.rank(wanted.seg, wanted.slot)?;
         let Some(window) = effective_role(set, wanted.seg, wanted.slot, request.books, penalties)
             .or_else(|| effective_role(set, wanted.seg, wanted.slot, None, penalties))
         else {
@@ -1124,7 +1306,7 @@ fn merge_also(
         };
         let applied_penalty = penalty_for(window, penalties);
         if applied_penalty != 0.0 {
-            rank = scorer.penalize(rank, applied_penalty);
+            rank = ranker.scorer().penalize(rank, applied_penalty);
         }
         weighed.push(Candidate {
             rank,

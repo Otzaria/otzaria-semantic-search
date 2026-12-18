@@ -1,11 +1,14 @@
-//! Score requested slots with the same kernels and occurrence roles as an unfiltered scan.
+//! Score requested slots with the same kernels and occurrence roles as an unfiltered scan:
+//! from VECTORS, or through the segment's IVF index where it is searched through one.
 
 use super::{
     check_window_penalty, effective_role, penalty_for, QueryScorer, ScanPenalties, ScanSet, Scorer,
+    SlotRanker,
 };
 use crate::cancellation::{CancellationToken, SCAN_CHECK_INTERVAL};
 use crate::errors::VectorStoreError;
 use crate::semantic::chunk_key::ChunkKey;
+use crate::semantic::ivf::vectors::IvfVectors;
 use crate::semantic::oxv::{codec::Codec, kernel::PreparedQuery};
 use crate::semantic::resolve::SlotRef;
 use std::cmp::Reverse;
@@ -97,23 +100,21 @@ fn find_duplicates(
     Ok(copies)
 }
 
-struct ScoredSlot<'a> {
+struct ScoredSlot {
     position: Position,
-    vector: &'a [u8],
-    scale: f32,
     penalty: f32,
 }
 
 /// Resolve the requested positions and their competing copies once for the query batch.
-struct ScorePlan<'a> {
+struct ScorePlan {
     slots: Vec<Option<(usize, Position)>>,
     groups: Vec<Range<usize>>,
-    candidates: Vec<ScoredSlot<'a>>,
+    candidates: Vec<ScoredSlot>,
 }
 
-impl<'a> ScorePlan<'a> {
+impl ScorePlan {
     fn new(
-        set: &ScanSet<'a>,
+        set: &ScanSet<'_>,
         duplicate_slots: &DuplicateSlots,
         slots: &[SlotRef],
         penalties: ScanPenalties,
@@ -153,11 +154,8 @@ impl<'a> ScorePlan<'a> {
                         let Some(window) = effective_role(set, seg, slot, None, penalties) else {
                             continue;
                         };
-                        let segment = set.segments[seg as usize].segment;
                         plan.candidates.push(ScoredSlot {
                             position: (seg, slot),
-                            vector: segment.vector(slot),
-                            scale: segment.vector_scale(slot).unwrap_or(1.0),
                             penalty: penalty_for(window, penalties),
                         });
                     }
@@ -171,11 +169,12 @@ impl<'a> ScorePlan<'a> {
         Ok(plan)
     }
 
-    fn score(
+    fn score<S: Scorer>(
         &self,
-        scorer: &impl Scorer,
+        ranker: &SlotRanker<'_, S>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Option<f32>>, VectorStoreError> {
+        let scorer = ranker.scorer();
         let mut winners = Vec::with_capacity(self.groups.len());
         for group in &self.groups {
             let mut best = None;
@@ -184,7 +183,7 @@ impl<'a> ScorePlan<'a> {
                     cancel.scan_checkpoint(index)?;
                 }
                 let slot = &self.candidates[index];
-                let mut rank = scorer.rank(slot.vector, slot.scale);
+                let mut rank = ranker.rank(slot.position.0, slot.position.1)?;
                 if slot.penalty != 0.0 {
                     rank = scorer.penalize(rank, slot.penalty);
                 }
@@ -220,8 +219,12 @@ fn slot_key(set: &ScanSet<'_>, slot: &SlotRef) -> Option<ChunkKey> {
     key.same_text(slot.key).then_some(key)
 }
 
+/// Each of `slots`' score for each query, as [`super::scan_ivf`] — or the exact scan, for a
+/// segment with no entry in `indexes` — scores it, penalties included.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn score_slots_many(
     set: &ScanSet<'_>,
+    indexes: &[Option<&IvfVectors>],
     codec: &Codec,
     duplicate_slots: &DuplicateSlots,
     queries: &[&[f32]],
@@ -230,11 +233,11 @@ pub(crate) fn score_slots_many(
     cancel: &CancellationToken,
 ) -> Result<Vec<Vec<Option<f32>>>, VectorStoreError> {
     cancel.check_scan_cancelled()?;
-    let mut queries = queries.iter().map(|query| {
+    let mut prepared = queries.iter().map(|query| {
         cancel.check_scan_cancelled()?;
         PreparedQuery::new(query, codec)
     });
-    let Some(first) = queries.next().transpose()? else {
+    let Some(first) = prepared.next().transpose()? else {
         return Ok(Vec::new());
     };
     check_window_penalty(window_penalty)?;
@@ -244,12 +247,25 @@ pub(crate) fn score_slots_many(
     };
     let plan = ScorePlan::new(set, duplicate_slots, slots, penalties, cancel)?;
     std::iter::once(Ok(first))
-        .chain(queries)
-        .map(|query| match QueryScorer::new(&query?) {
-            QueryScorer::Int8(scorer) => plan.score(&scorer, cancel),
-            QueryScorer::Int8PerVector(scorer) => plan.score(&scorer, cancel),
-            QueryScorer::Rotated(scorer) => plan.score(&scorer, cancel),
-            QueryScorer::Float(scorer) => plan.score(&scorer, cancel),
+        .chain(prepared)
+        .zip(queries)
+        .map(|(prepared, query)| {
+            let prepared = prepared?;
+            let indexes = indexes.iter().copied();
+            match QueryScorer::new(&prepared) {
+                QueryScorer::Int8(scorer) => {
+                    plan.score(&SlotRanker::new(set, &scorer, indexes, query)?, cancel)
+                }
+                QueryScorer::Int8PerVector(scorer) => {
+                    plan.score(&SlotRanker::new(set, &scorer, indexes, query)?, cancel)
+                }
+                QueryScorer::Rotated(scorer) => {
+                    plan.score(&SlotRanker::new(set, &scorer, indexes, query)?, cancel)
+                }
+                QueryScorer::Float(scorer) => {
+                    plan.score(&SlotRanker::new(set, &scorer, indexes, query)?, cancel)
+                }
+            }
         })
         .collect()
 }
@@ -257,6 +273,7 @@ pub(crate) fn score_slots_many(
 /// Score physical slots already selected by a scan, without looking up other copies.
 pub(crate) fn score_selected_slots_many(
     set: &ScanSet<'_>,
+    indexes: &[Option<&IvfVectors>],
     codec: &Codec,
     queries: &[&[f32]],
     slots: &[SlotRef],
@@ -266,44 +283,58 @@ pub(crate) fn score_selected_slots_many(
     if queries.is_empty() {
         return Ok(Vec::new());
     }
-    let mut vectors = Vec::with_capacity(slots.len());
+    let mut positions = Vec::with_capacity(slots.len());
     for (index, slot) in slots.iter().enumerate() {
         if index.is_multiple_of(SCAN_CHECK_INTERVAL) {
             cancel.check_scan_cancelled()?;
         }
-        vectors.push(slot_key(set, slot).map(|_| {
-            let segment = set.segments[slot.seg as usize].segment;
-            (
-                segment.vector(slot.slot),
-                segment.vector_scale(slot.slot).unwrap_or(1.0),
-            )
-        }));
+        positions.push(slot_key(set, slot).map(|_| (slot.seg, slot.slot)));
     }
     let mut rows = Vec::with_capacity(queries.len());
     for query in queries {
         cancel.check_scan_cancelled()?;
-        let query = PreparedQuery::new(query, codec)?;
-        rows.push(match QueryScorer::new(&query) {
-            QueryScorer::Int8(scorer) => score_selected(&scorer, &vectors, cancel)?,
-            QueryScorer::Int8PerVector(scorer) => score_selected(&scorer, &vectors, cancel)?,
-            QueryScorer::Rotated(scorer) => score_selected(&scorer, &vectors, cancel)?,
-            QueryScorer::Float(scorer) => score_selected(&scorer, &vectors, cancel)?,
+        let prepared = PreparedQuery::new(query, codec)?;
+        let indexes = indexes.iter().copied();
+        rows.push(match QueryScorer::new(&prepared) {
+            QueryScorer::Int8(scorer) => score_selected(
+                &SlotRanker::new(set, &scorer, indexes, query)?,
+                &positions,
+                cancel,
+            )?,
+            QueryScorer::Int8PerVector(scorer) => score_selected(
+                &SlotRanker::new(set, &scorer, indexes, query)?,
+                &positions,
+                cancel,
+            )?,
+            QueryScorer::Rotated(scorer) => score_selected(
+                &SlotRanker::new(set, &scorer, indexes, query)?,
+                &positions,
+                cancel,
+            )?,
+            QueryScorer::Float(scorer) => score_selected(
+                &SlotRanker::new(set, &scorer, indexes, query)?,
+                &positions,
+                cancel,
+            )?,
         });
     }
     Ok(rows)
 }
 
-fn score_selected(
-    scorer: &impl Scorer,
-    vectors: &[Option<(&[u8], f32)>],
+fn score_selected<S: Scorer>(
+    ranker: &SlotRanker<'_, S>,
+    positions: &[Option<Position>],
     cancel: &CancellationToken,
 ) -> Result<Vec<Option<f32>>, VectorStoreError> {
-    let mut row = Vec::with_capacity(vectors.len());
-    for (index, vector) in vectors.iter().enumerate() {
+    let mut row = Vec::with_capacity(positions.len());
+    for (index, position) in positions.iter().enumerate() {
         if index.is_multiple_of(SCAN_CHECK_INTERVAL) {
             cancel.scan_checkpoint(index)?;
         }
-        row.push(vector.map(|(vector, scale)| scorer.score(scorer.rank(vector, scale))));
+        row.push(match position {
+            Some((seg, slot)) => Some(ranker.scorer().score(ranker.rank(*seg, *slot)?)),
+            None => None,
+        });
     }
     Ok(row)
 }

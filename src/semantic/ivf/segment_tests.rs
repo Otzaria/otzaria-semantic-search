@@ -2,6 +2,7 @@ use super::*;
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
 use crate::semantic::ivf::faiss::write_test_index;
+use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::kernel::PreparedQuery;

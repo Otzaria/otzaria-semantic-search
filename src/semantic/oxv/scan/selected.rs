@@ -1,16 +1,22 @@
 use super::{
     check_dim, check_penalties, hits, penalty_for, Candidate, QueryScorer, ScanPenalties,
-    ScanRequest, ScanSet, Scorer,
+    ScanRequest, ScanSet, Scorer, SlotRanker,
 };
 use crate::cancellation::{CancellationToken, SCAN_CHECK_INTERVAL};
 use crate::errors::VectorStoreError;
+use crate::semantic::ivf::vectors::IvfVectors;
 use crate::semantic::oxv::kernel::PreparedQuery;
 use crate::semantic::resolve::{SelectedSlot, VectorHit};
 use std::collections::HashMap;
 
+/// The best of `selected`, each scored through its segment's entry in `indexes` where it
+/// has one — with the raw `query` — and from VECTORS with `prepared` elsewhere.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_selected(
     set: &ScanSet<'_>,
-    query: &PreparedQuery,
+    indexes: &[Option<&IvfVectors>],
+    query: &[f32],
+    prepared: &PreparedQuery,
     request: &ScanRequest<'_>,
     selected: &[SelectedSlot],
     penalties: ScanPenalties,
@@ -21,25 +27,35 @@ pub(crate) fn scan_selected(
     if request.top_k == 0 {
         return Ok(Vec::new());
     }
-    check_dim(set, query)?;
-    match QueryScorer::new(query) {
-        QueryScorer::Int8(scorer) => select(set, &scorer, request, selected, penalties, cancel),
-        QueryScorer::Int8PerVector(scorer) => {
-            select(set, &scorer, request, selected, penalties, cancel)
-        }
-        QueryScorer::Rotated(scorer) => select(set, &scorer, request, selected, penalties, cancel),
-        QueryScorer::Float(scorer) => select(set, &scorer, request, selected, penalties, cancel),
+    check_dim(set, prepared)?;
+    let indexes = indexes.iter().copied();
+    macro_rules! ranked {
+        ($scorer:expr) => {
+            select(
+                &SlotRanker::new(set, $scorer, indexes, query)?,
+                request,
+                selected,
+                penalties,
+                cancel,
+            )
+        };
+    }
+    match QueryScorer::new(prepared) {
+        QueryScorer::Int8(scorer) => ranked!(&scorer),
+        QueryScorer::Int8PerVector(scorer) => ranked!(&scorer),
+        QueryScorer::Rotated(scorer) => ranked!(&scorer),
+        QueryScorer::Float(scorer) => ranked!(&scorer),
     }
 }
 
-fn select(
-    set: &ScanSet<'_>,
-    scorer: &impl Scorer,
+fn select<S: Scorer>(
+    ranker: &SlotRanker<'_, S>,
     request: &ScanRequest<'_>,
     selected: &[SelectedSlot],
     penalties: ScanPenalties,
     cancel: &CancellationToken,
 ) -> Result<Vec<VectorHit>, VectorStoreError> {
+    let (set, scorer) = (ranker.set, ranker.scorer());
     let mut by_key = HashMap::new();
     for (visited, wanted) in selected.iter().enumerate() {
         if visited.is_multiple_of(SCAN_CHECK_INTERVAL) {
@@ -56,8 +72,7 @@ fn select(
         if !key.same_text(slot.key) {
             continue;
         }
-        let scale = segment.segment.vector_scale(slot.slot).unwrap_or(1.0);
-        let mut rank = scorer.rank(segment.segment.vector(slot.slot), scale);
+        let mut rank = ranker.rank(slot.seg, slot.slot)?;
         let penalty = penalty_for(wanted.window, penalties);
         if penalty != 0.0 {
             rank = scorer.penalize(rank, penalty);

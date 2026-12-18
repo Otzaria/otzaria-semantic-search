@@ -1261,3 +1261,32 @@ fn a_vectorless_segment_is_refused_where_it_contradicts_itself() {
     let reason = corrupted(Segment::open(&path));
     assert!(reason.contains("IVF_BINDING besides"), "{reason}");
 }
+
+/// The exact scan has nothing to score a vectorless segment with, and says so.
+#[test]
+fn the_exact_scan_refuses_a_vectorless_segment() {
+    use super::scan::{scan_segments, ScanRequest};
+    use super::writer::strip_vectors;
+    let dir = TempDir::new("vectorless_scan");
+    let full = strippable(&dir).remove(0);
+    let path = dir.join("stripped.oxv");
+    strip_vectors(&open(&full), binding(), &path).unwrap();
+    let stripped = open(&path);
+    let request = ScanRequest {
+        top_k: 5,
+        books: None,
+        threads: 1,
+        window_penalty: 0.0,
+    };
+    let error = scan_segments(
+        &[&stripped],
+        &Random(1).unit(DIM),
+        &request,
+        &CancellationToken::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, VectorStoreError::SearchFailed { reason } if reason.contains("IVF index")),
+        "{error}"
+    );
+}

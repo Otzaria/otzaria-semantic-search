@@ -159,6 +159,21 @@ pub fn compact(
         });
     };
 
+    // Its vectors would be the index's 8-bit codes, encoded again: worse than either, in a
+    // segment as large as the full one, with no index to search it by — which only the
+    // build that made the index can make.
+    if let Some(segment) = set.segments().iter().find(|segment| !segment.has_vectors()) {
+        return Err(VectorStoreError::CommitFailed {
+            reason: format!(
+                "{} cannot be compacted: segment {} keeps its vectors in its IVF index, and a \
+                 set of such segments is compacted where its index is built",
+                dir.display(),
+                segment.path().display()
+            ),
+        }
+        .into());
+    }
+
     let codec = set.codec().clone();
     let width = codec.bytes_per_vector() as u64 + if codec.has_vector_scales() { 4 } else { 0 };
     let estimate = info.slots_live * (width + 20) + (64 << 10);
