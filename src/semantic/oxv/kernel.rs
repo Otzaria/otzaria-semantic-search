@@ -311,6 +311,8 @@ pub(crate) fn select() -> (DotKernel, &'static str) {
 /// Every kernel this CPU can run, for the tests that hold them to the scalar one.
 #[cfg(test)]
 pub(crate) fn available() -> Vec<(DotKernel, &'static str)> {
+    // Pushed to on x86-64 and aarch64 only.
+    #[allow(unused_mut)]
     let mut kernels: Vec<(DotKernel, &'static str)> = vec![(dot_scalar, "scalar")];
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
@@ -458,6 +460,8 @@ pub(crate) fn select_nibbles() -> (NibbleKernel, &'static str) {
 /// Every 4-bit kernel this CPU can run.
 #[cfg(test)]
 pub(crate) fn available_nibbles() -> Vec<(NibbleKernel, &'static str)> {
+    // Pushed to on x86-64 and aarch64 only.
+    #[allow(unused_mut)]
     let mut kernels: Vec<(NibbleKernel, &'static str)> = vec![(nibbles_scalar, "scalar")];
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
