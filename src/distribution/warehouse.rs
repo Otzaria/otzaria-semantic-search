@@ -184,7 +184,7 @@ impl AppendLock {
             .write(true)
             .open(dir.join(LOCK))
             .map_err(io_error(format!("opening {}", dir.join(LOCK).display())))?;
-        match lock.try_lock() {
+        match crate::file_lock::try_lock(&lock) {
             Ok(()) => Ok(Self(lock)),
             Err(std::fs::TryLockError::WouldBlock) => Err(malformed(format!(
                 "{} is being added to by another process",
@@ -202,7 +202,7 @@ impl Drop for AppendLock {
     /// Unlocked, not only closed: a process spawned meanwhile shares the descriptor until it
     /// execs, and closing ours would leave the lock held by its copy.
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = crate::file_lock::unlock(&self.0);
     }
 }
 

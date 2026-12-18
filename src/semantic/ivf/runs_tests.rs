@@ -207,37 +207,41 @@ fn an_index_whose_ids_are_not_the_slots_is_refused() {
     let dir = TempDir::new("ivf_runs_ids");
     let (_, index_path, segment, _) = fixture(&dir, 4);
     let bytes = std::fs::read(&index_path).unwrap();
-    let layout = IvfLayout::open(&index_path).unwrap();
+    // Every layout is dropped before the file is rewritten: Windows refuses to write a
+    // file that is still mapped.
+    let (at, copied) = {
+        let layout = IvfLayout::open(&index_path).unwrap();
+        let list = (0..NLIST).find(|&l| layout.list_len(l) >= 2).unwrap();
+        let second = layout.ids(list).get(1);
+        let copied = (0..NLIST)
+            .filter(|&other| other != list)
+            .flat_map(|other| layout.ids(other).iter())
+            .find(|&id| id < second)
+            .unwrap();
+        (layout.ids_range(list).start, copied)
+    };
+    let refusal = |bytes: &[u8]| {
+        std::fs::write(&index_path, bytes).unwrap();
+        build_runs(&IvfLayout::open(&index_path).unwrap(), &segment)
+            .unwrap_err()
+            .to_string()
+    };
+
     // The first id of a list made a copy of its second: out of order.
-    let list = (0..NLIST).find(|&l| layout.list_len(l) >= 2).unwrap();
-    let at = layout.ids_range(list).start;
     let mut unordered = bytes.clone();
     unordered.copy_within(at + 8..at + 16, at);
-    std::fs::write(&index_path, &unordered).unwrap();
-    let error = build_runs(&IvfLayout::open(&index_path).unwrap(), &segment)
-        .unwrap_err()
-        .to_string();
+    let error = refusal(&unordered);
     assert!(error.contains("ascend"), "{error}");
 
     // The first id of a list made one of another list's, still below its second.
-    let second = layout.ids(list).get(1);
-    let copied = (0..NLIST)
-        .filter(|&other| other != list)
-        .flat_map(|other| layout.ids(other).iter())
-        .find(|&id| id < second)
-        .unwrap();
     let mut twice = bytes.clone();
     twice[at..at + 8].copy_from_slice(&copied.to_le_bytes());
-    std::fs::write(&index_path, &twice).unwrap();
-    let layout = IvfLayout::open(&index_path).unwrap();
-    let error = build_runs(&layout, &segment).unwrap_err().to_string();
+    let error = refusal(&twice);
     assert!(error.contains("twice"), "{error}");
 
     let mut outside = bytes;
     outside[at..at + 8].copy_from_slice(&999i64.to_le_bytes());
-    std::fs::write(&index_path, &outside).unwrap();
-    let layout = IvfLayout::open(&index_path).unwrap();
-    let error = build_runs(&layout, &segment).unwrap_err().to_string();
+    let error = refusal(&outside);
     assert!(error.contains("not a slot"), "{error}");
 }
 
