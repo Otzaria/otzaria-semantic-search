@@ -104,7 +104,8 @@ fn a_stripped_segment_opens_against_its_own_index_alone() {
     let out = dir.join("out");
     std::fs::create_dir_all(&out).unwrap();
     let stripped = strip_beside(&segment, &out).unwrap();
-    assert!(stripped.linked);
+    // Android's SELinux policy refuses hard links, so there the index is copied.
+    assert_eq!(stripped.linked, !cfg!(target_os = "android"));
     let vectorless = Segment::open(&stripped.segment.path).unwrap();
     assert!(!vectorless.has_vectors());
     assert_eq!(
