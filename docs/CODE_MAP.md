@@ -82,6 +82,7 @@ otzaria-semantic-search/
     │   ├── official_index.rs               # מסלול האפליקציה: סט מותקן + מודל, read-only; מחזיר hits
     │   ├── resolve.rs                      # VectorHit ו-CandidateResolver: הפורט אל השורות החיות של המארח
     │   ├── oxv/                            # פורמט ה-segment: format, codec, writer, reader, kernel, scan
+    │   ├── ivf/                            # אינדקס ה-IVF-SQ8 ליד segment: layout, runs, vectors, strip, faiss
     │   ├── segment_set/                    # הסט על המכשיר: install, compact, recover, GC, scrub, retire
     │   ├── manifest.rs                     # מעקב גירסאות קבצים אטומי (JSON)
     │   ├── store.rs                        # Vector DB בזיכרון למסלול הפיתוח (Pre-normalized + Heap)
@@ -457,7 +458,9 @@ otzaria-semantic-search/
     חסום. `segment_id` של שחרור דטרמיניסטי ונשאר כפי שפורסם; ל-segment שנדחס על המכשיר
     המזהה הוא digest של כל מה שהוא מחזיק (§3.6 של החוזה), ולכן שתי דחיסות שונות — שני שמות.
   - `reader` — `Segment::open` ממפה (memmap2), בודק את ה-header, את ה-CRC של כל section
-    קטן ואת העקביות המבנית; `verify_blocks` קורא כל block.
+    קטן ואת העקביות המבנית; `verify_blocks` קורא כל block. segment בלי וקטורים
+    (`has_vectors` false, `ivf_binding`) — §3.7 של החוזה; `strip_vectors` ו-
+    `vectorless_segment_id` ב-`writer` כותבים אותו.
   - `kernel` — מכפלה סקלרית בשלמים, מול קודים של 8 ושל 4 ביטים: scalar, AVX2 ו-NEON, זהות
     ביט אחר ביט; שאילתה מוכנה — ומסובבת, ל-`rot192-i8i4` — כך שאף סכום ביניים אינו גולש. ה-`unsafe` היחיד הוא ה-intrinsics, וכל ליבה נבדקת מול
     ה-scalar.
@@ -469,6 +472,19 @@ otzaria-semantic-search/
     `scan_many` / `scan_segments_many` מנקדות כל וקטור מול כמה שאילתות בעודו במטמון המעבד,
     כדי לחסוך קריאות מהזיכרון. כל שאילתה מקבלת את אותן תוצאות שהייתה מקבלת בסריקה נפרדת.
     אצוות גדולות מתחלקות לקבוצות כדי להגביל את הזיכרון הדרוש למועמדים.
+    `scan_ivf` — segments עם אינדקס IVF דרכו, השאר בסריקה; כל slot של segment כזה מדורג
+    בסקאלה של האינדקס (`SlotRanker`: slots שמסנן אוסף ו-slots שהמארח נוקב בהם), וסריקה
+    מדויקת מסרבת ל-segment בלי וקטורים.
+
+* [`src/semantic/ivf/`](../src/semantic/ivf/mod.rs) — **אינדקס ה-IVF שליד segment.**
+  - `layout` — קובץ ה-FAISS נקרא במקומו: רשימות, centroids, טווחי SQ8, ראש הקובץ
+    (`head_crc32`), ציון ופענוח של קוד.
+  - `runs` — `<id>.ivf.runs` גרסה 2: ה-runs של כל ספר ברשימות, והרשימה של כל slot.
+  - `vectors` — `IvfVectors`: slot בודד נמצא (רשימה + חיפוש בינארי ב-ids), מדורג ומפוענח;
+    `index_query` הוא המקום היחיד שבו שאילתה הופכת לשאילתת האינדקס.
+  - `strip` — `strip_beside`: segment בלי וקטורים, עם האינדקס וטבלת runs משלו
+    (`strip-vectors` ב-CLI).
+  - `faiss` ו-`SegmentIvf` (feature `faiss-ivf`) — החיפוש עצמו, nprobe 64.
 
 * [`src/semantic/segment_set/`](../src/semantic/segment_set/mod.rs) — **הסט על המכשיר.**
   - `SegmentSet::open` — שחזור כשה-lock פנוי, ואז הדור ש-`CURRENT` מונה, או `PREVIOUS`;
@@ -477,8 +493,8 @@ otzaria-semantic-search/
     `segments()` לקריאה בלבד, ו-`is_live(seg, slot)` — האם slot חי בדור הזה.
   - `book_slots(name)` → `StoredSlot` — הרשומות של ספר כפי ש-`book_occurrences` מונה אותן,
     כל אחת עם הסלוט החי שמחזיק את המפתח שלה (סלוט ראשי, extra, או יעד של רשומה זרה).
-    `decode_slot` — הווקטור כפי שה-codec מפענח אותו, בלי נרמול: מכפלה עם שאילתה היא ציון
-    הסריקה לפני קנסות. `score_slots_many` — חישוב ישיר לסלוטים המבוקשים ולהעתקים חיים של
+    `decode_slot` — הווקטור כפי שה-codec מפענח אותו (או האינדקס, ל-segment שמחופש דרכו),
+    בלי נרמול: מכפלה עם שאילתה היא ציון הסריקה לפני קנסות. `score_slots_many` — חישוב ישיר לסלוטים המבוקשים ולהעתקים חיים של
     המפתחות שלהם. הציון וההכרעה בין העתקים זהים לסריקה מלאה. מפת ההעתקים נבנית מטבלת
     המפתחות בבקשה הראשונה עם סלוט חי ונשמרת בדור הפתוח.
   - `install_package` — segment ו-manifest של שחרור, לפי §5.3 של החוזה: אימות, staging,
