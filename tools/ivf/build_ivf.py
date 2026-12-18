@@ -7,6 +7,10 @@ with residual encoding, one entry per slot, id = slot, added in ascending slot o
 ascend inside every inverted list (clients rely on that). Clients map it with
 `IO_FLAG_MMAP_IFC`.
 
+--codes picks a smaller code for a segment that keeps its VECTORS: sq4 (QT_4bit, half the
+codes) or pq64 (`IndexIVFPQ`, 64 bytes a vector). Such an index only picks candidates; the
+client rescores them from the segment's vectors, and never strips a segment to one.
+
 With --rotate the index holds R·x for a seeded random orthogonal R, which spreads every
 vector's energy evenly over the dimensions the scalar quantizer codes one by one. Inner
 products are unchanged; clients rotate the query with the R stored in `<id>.ivf.rot`, whose
@@ -39,7 +43,7 @@ import numpy as np
 
 FAISS_VERSION = "1.16.1"
 TOOL = "otzaria-ivf-build"
-TOOL_VERSION = 2
+TOOL_VERSION = 3
 
 # OXV layout, from src/semantic/oxv/format.rs.
 MAGIC = b"OXVSEG\r\n"
@@ -88,6 +92,10 @@ CHUNK = 1 << 18
 ROT_MAGIC = b"OXVROT01"
 ROT_HEADER = struct.Struct("<8sIIQ")  # magic, d, nlist, CRC-32 of the centroids' f32 bytes
 RANGES = ("minmax", "optim", "quantiles", "meanstd")
+# What --codes names: the FAISS index and its code. sq8 scores slots alone; the others only
+# pick candidates for a client to rescore from the segment's VECTORS.
+CODES = ("sq8", "sq4", "pq64")
+PQ_M, PQ_NBITS = 64, 8
 
 
 class BuildError(Exception):
@@ -433,13 +441,27 @@ def require_faiss():
     return faiss
 
 
-def new_index(faiss, d: int, nlist: int, value_range: tuple[str, float] = ("minmax", 0.0)):
+def new_index(faiss, d: int, nlist: int, value_range: tuple[str, float] = ("minmax", 0.0),
+              codes: str = "sq8"):
     quantizer = faiss.IndexFlatIP(d)
-    index = faiss.IndexIVFScalarQuantizer(quantizer, d, nlist, faiss.ScalarQuantizer.QT_8bit,
-                                          faiss.METRIC_INNER_PRODUCT)
+    if codes == "pq64":
+        if d % PQ_M:
+            raise BuildError(f"pq64 splits a vector into {PQ_M} parts, and the width {d} does not divide")
+        return faiss.IndexIVFPQ(quantizer, d, nlist, PQ_M, PQ_NBITS, faiss.METRIC_INNER_PRODUCT)
+    qtype = {"sq8": faiss.ScalarQuantizer.QT_8bit, "sq4": faiss.ScalarQuantizer.QT_4bit}[codes]
+    index = faiss.IndexIVFScalarQuantizer(quantizer, d, nlist, qtype, faiss.METRIC_INNER_PRODUCT)
     index.sq.rangestat = getattr(faiss.ScalarQuantizer, "RS_" + value_range[0])
     index.sq.rangestat_arg = value_range[1]
     return index
+
+
+def codes_of(faiss, index) -> str | None:
+    """What --codes would have built `index`, or None for any other index."""
+    if type(index) is faiss.IndexIVFPQ:
+        return "pq64" if (index.pq.M, index.pq.nbits) == (PQ_M, PQ_NBITS) else None
+    if type(index) is faiss.IndexIVFScalarQuantizer:
+        return {faiss.ScalarQuantizer.QT_8bit: "sq8", faiss.ScalarQuantizer.QT_4bit: "sq4"}.get(index.sq.qtype)
+    return None
 
 
 def rotation(seed: int, d: int) -> np.ndarray:
@@ -501,28 +523,34 @@ def base_segment(base_path: Path, segment) -> dict | None:
     return {k: built_for.get(k) for k in ("segment_id", "kind", "to_library_version")}
 
 
-def from_base(faiss, base_path: Path, d: int, nlist: int | None):
-    """An empty index with the base's trained quantizer and SQ ranges."""
+def from_base(faiss, base_path: Path, d: int, nlist: int | None, codes: str | None = None):
+    """An empty index with the base's code, trained quantizer and SQ ranges or PQ codebooks,
+    and the code's name."""
     base = faiss.read_index(str(base_path), faiss.IO_FLAG_MMAP_IFC)
-    if not isinstance(base, faiss.IndexIVFScalarQuantizer):
-        raise BuildError(f"{base_path}: a {type(base).__name__}, not an IndexIVFScalarQuantizer")
+    base_codes = codes_of(faiss, base)
+    if base_codes is None:
+        raise BuildError(f"{base_path}: a {type(base).__name__}, not an index --codes builds")
+    if codes is not None and codes != base_codes:
+        raise BuildError(f"{base_path} holds {base_codes} codes, --codes {codes}: a delta takes its base's")
     if base.d != d:
         raise BuildError(f"{base_path}: dimension {base.d}, the segment's is {d}")
     if nlist is not None and nlist != base.nlist:
         raise BuildError(f"{base_path}: nlist {base.nlist}, --nlist {nlist}")
-    if (base.sq.qtype != faiss.ScalarQuantizer.QT_8bit or base.metric_type != faiss.METRIC_INNER_PRODUCT
-            or not base.by_residual or not base.is_trained):
-        raise BuildError(f"{base_path}: not a trained residual QT_8bit inner-product index")
-    index = new_index(faiss, d, base.nlist)
+    if base.metric_type != faiss.METRIC_INNER_PRODUCT or not base.by_residual or not base.is_trained:
+        raise BuildError(f"{base_path}: not a trained residual inner-product index")
+    index = new_index(faiss, d, base.nlist, codes=base_codes)
     index.quantizer.add(faiss.downcast_index(base.quantizer).reconstruct_n(0, base.nlist))
-    faiss.copy_array_to_vector(faiss.vector_to_array(base.sq.trained), index.sq.trained)
+    if base_codes == "pq64":
+        faiss.copy_array_to_vector(faiss.vector_to_array(base.pq.centroids), index.pq.centroids)
+    else:
+        faiss.copy_array_to_vector(faiss.vector_to_array(base.sq.trained), index.sq.trained)
     index.is_trained = True
     matrix = None
     if rot_path(base_path).exists():
         matrix, rot_nlist, crc = read_rot(rot_path(base_path), d)
         if rot_nlist != base.nlist or crc != centroid_crc(faiss, base):
             raise BuildError(f"{rot_path(base_path)} belongs to another index")
-    return index, matrix
+    return index, matrix, base_codes
 
 
 def list_ids(faiss, index) -> list[np.ndarray]:
@@ -603,8 +631,10 @@ def build(args) -> dict:
     if args.base_index:
         if args.rotate is not None:
             raise BuildError("--rotate with --base-index: a delta takes its base's rotation")
+        if args.range is not None:
+            raise BuildError("--range with --base-index: a delta takes its base's ranges")
         built_for = base_segment(args.base_index, segment)
-        index, matrix = from_base(faiss, args.base_index, d, args.nlist)
+        index, matrix, codes = from_base(faiss, args.base_index, d, args.nlist, args.codes)
         nlist = index.nlist
         hashes["base_index"] = sha256_file(args.base_index)
         train_info = {"trained": False, "base_index": str(args.base_index), "base_segment": built_for}
@@ -613,7 +643,10 @@ def build(args) -> dict:
         nlist = args.nlist or default_nlist(n)
         if nlist > n:
             raise BuildError(f"nlist {nlist} exceeds the {n} slots it would be trained on")
-        index = new_index(faiss, d, nlist, args.range)
+        codes = args.codes or "sq8"
+        if codes == "pq64" and args.range is not None:
+            raise BuildError("--range sets a scalar quantizer's ranges, and pq64 has none")
+        index = new_index(faiss, d, nlist, args.range or ("minmax", 0.0), codes)
         index.cp.seed = args.seed
         if args.rotate is not None:
             matrix = rotation(args.rotate, d)
@@ -681,17 +714,22 @@ def build(args) -> dict:
     hasher.join()
 
     mean = sizes.mean()
+    value_range = args.range or ("minmax", 0.0)
     meta = {
         "tool": TOOL,
         "tool_version": TOOL_VERSION,
         "tool_sha256": sha256_file(Path(__file__)),
         "faiss_version": faiss.__version__,
-        "index_type": "IndexIVFScalarQuantizer",
+        "index_type": "IndexIVFPQ" if codes == "pq64" else "IndexIVFScalarQuantizer",
         "quantizer": "IndexFlatIP",
         "metric": "inner_product",
-        "qtype": "QT_8bit",
+        "codes": codes,
+        "qtype": {"sq8": "QT_8bit", "sq4": "QT_4bit"}.get(codes),
+        "pq": {"M": PQ_M, "nbits": PQ_NBITS} if codes == "pq64" else None,
+        "scores_alone": codes == "sq8",
         "by_residual": True,
-        "range": {"stat": args.range[0], "arg": args.range[1]} if not args.base_index else "base",
+        "range": None if codes == "pq64" else "base" if args.base_index
+        else {"stat": value_range[0], "arg": value_range[1]},
         "rotation": None if matrix is None else {"file": out_rot.name, "seed": args.rotate,
                                                  "centroid_crc32": crc},
         "ids": "slot, ascending within every list",
@@ -748,8 +786,11 @@ def parse(argv=None):
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="training sample and k-means seed")
     parser.add_argument("--rotate", type=int, metavar="SEED",
                         help="store R·x for a random orthogonal R from SEED (writes <id>.ivf.rot)")
-    parser.add_argument("--range", type=parse_range, default=("minmax", 0.0), metavar="STAT[:ARG]",
-                        help="the SQ8 value range: minmax (default), optim, quantiles:0.001, meanstd:3")
+    parser.add_argument("--codes", choices=CODES,
+                        help="sq8 (default), or for a segment that keeps its vectors the smaller sq4 or "
+                             "pq64, whose candidates the client rescores (default with --base-index: the base's)")
+    parser.add_argument("--range", type=parse_range, metavar="STAT[:ARG]",
+                        help="the SQ value range: minmax (default), optim, quantiles:0.001, meanstd:3")
     parser.add_argument("--chunk", type=int, default=CHUNK, help="vectors per add")
     parser.add_argument("--force", action="store_true", help="replace existing outputs")
     args = parser.parse_args(argv)
@@ -764,7 +805,7 @@ def main(argv=None) -> int:
     except BuildError as error:
         log(f"error: {error}")
         return 1
-    print(json.dumps({k: meta[k] for k in ("nlist", "ntotal", "vector_source", "index_bytes")}))
+    print(json.dumps({k: meta[k] for k in ("codes", "nlist", "ntotal", "vector_source", "index_bytes")}))
     return 0
 
 

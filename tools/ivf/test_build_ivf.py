@@ -489,6 +489,82 @@ def test_a_delta_takes_its_base_rotation(tmp_path):
                              str(other / "seg.ivf.faiss"), "--out-dir", str(tmp_path / "d2")]))
 
 
+def list_codes(index, list_no):
+    size = index.invlists.list_size(list_no) * index.code_size
+    return faiss.rev_swig_ptr(index.invlists.get_codes(list_no), size).copy() if size else np.empty(0, np.uint8)
+
+
+@pytest.mark.parametrize("codes, kind, code_size", [("sq4", faiss.IndexIVFScalarQuantizer, 32),
+                                                    ("pq64", faiss.IndexIVFPQ, 64)])
+def test_compact_codes_are_built_and_named(tmp_path, codes, kind, code_size):
+    wh, seg, x, _, _ = build_from_warehouse(tmp_path, d=64)
+    out = tmp_path / "out"
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--codes", codes, "--out-dir", out) == 0
+    index = load(out / "seg.ivf.faiss")
+    assert type(index) is kind and index.code_size == code_size and index.by_residual
+    assert ivf.codes_of(faiss, index) == codes
+    ids = ivf.list_ids(faiss, index)
+    np.testing.assert_array_equal(np.sort(np.concatenate(ids)), np.arange(3000))
+    index.nprobe = 16
+    _, found = index.search(x, 1)
+    assert np.mean(found[:, 0] == np.arange(3000)) > 0.9
+    meta = json.loads((out / "seg.ivf.json").read_text())
+    assert meta["codes"] == codes and meta["scores_alone"] is False
+    if codes == "pq64":
+        assert meta["index_type"] == "IndexIVFPQ" and meta["pq"] == {"M": 64, "nbits": 8}
+        assert meta["qtype"] is None and meta["range"] is None
+    else:
+        assert meta["qtype"] == "QT_4bit" and meta["range"] == {"stat": "minmax", "arg": 0.0}
+    assert (out / "seg.ivf.faiss").read_bytes()[:4] == (b"IwPQ" if codes == "pq64" else b"IwSq")
+
+
+def test_the_default_codes_are_sq8(tmp_path):
+    wh, seg, _, _, _ = build_from_warehouse(tmp_path)
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--out-dir", tmp_path / "out") == 0
+    meta = json.loads((tmp_path / "out/seg.ivf.json").read_text())
+    assert meta["codes"] == "sq8" and meta["qtype"] == "QT_8bit" and meta["scores_alone"] is True
+    assert ivf.codes_of(faiss, load(tmp_path / "out/seg.ivf.faiss")) == "sq8"
+
+
+@pytest.mark.parametrize("codes", ["sq4", "pq64"])
+def test_a_delta_takes_its_base_codes_and_their_training(tmp_path, codes):
+    wh, seg, _, shas, vectors = build_from_warehouse(tmp_path, d=64)
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--codes", codes,
+               "--out-dir", tmp_path / "base") == 0
+    base_path = tmp_path / "base/seg.ivf.faiss"
+    delta = segment_over(tmp_path, shas, np.arange(3990, 4000), 64, name="delta.oxv", flags=ivf.FLAG_DELTA)
+    assert run("--segment", delta, "--warehouse", wh, "--base-index", base_path,
+               "--out-dir", tmp_path / "delta") == 0
+    base, small = load(base_path), load(tmp_path / "delta/delta.ivf.faiss")
+    assert ivf.codes_of(faiss, small) == codes and small.ntotal == 10
+    trained = (lambda i: i.pq.centroids) if codes == "pq64" else (lambda i: i.sq.trained)
+    np.testing.assert_array_equal(faiss.vector_to_array(trained(small)), faiss.vector_to_array(trained(base)))
+    rebuilt = faiss.read_index(str(base_path))
+    rebuilt.reset()
+    rebuilt.add_with_ids(vectors[3990:4000], np.arange(10, dtype=np.int64))
+    for list_no in range(16):
+        np.testing.assert_array_equal(list_codes(small, list_no), list_codes(rebuilt, list_no))
+    assert json.loads((tmp_path / "delta/delta.ivf.json").read_text())["codes"] == codes
+    other = "sq8" if codes != "sq8" else "sq4"
+    with pytest.raises(ivf.BuildError, match="a delta takes its base's"):
+        ivf.build(ivf.parse(["--segment", str(delta), "--warehouse", str(wh), "--base-index", str(base_path),
+                             "--codes", other, "--out-dir", str(tmp_path / "d")]))
+    with pytest.raises(ivf.BuildError, match="takes its base's ranges"):
+        ivf.build(ivf.parse(["--segment", str(delta), "--warehouse", str(wh), "--base-index", str(base_path),
+                             "--range", "optim", "--out-dir", str(tmp_path / "d")]))
+
+
+def test_pq64_refuses_ranges_and_a_width_it_cannot_split(tmp_path):
+    wh, seg, _, _, _ = build_from_warehouse(tmp_path, d=64)
+    with pytest.raises(ivf.BuildError, match="pq64 has none"):
+        ivf.build(ivf.parse(["--segment", str(seg), "--warehouse", str(wh), "--nlist", "16", "--codes", "pq64",
+                             "--range", "optim", "--out-dir", str(tmp_path / "d")]))
+    wh, seg, _, _, _ = build_from_warehouse(tmp_path / "narrow", d=16)
+    with pytest.raises(ivf.BuildError, match="does not divide"):
+        ivf.build(ivf.parse(["--segment", str(seg), "--warehouse", str(wh), "--nlist", "16", "--codes", "pq64",
+                             "--out-dir", str(tmp_path / "d")]))
+
+
 def test_an_unknown_range_is_refused():
     with pytest.raises(SystemExit):
         ivf.parse(["--segment", "s.oxv", "--decode", "--range", "median"])
