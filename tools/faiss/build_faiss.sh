@@ -134,6 +134,12 @@ src="${src:-$work/faiss}"
 checkout "$src" "$FAISS_TAG" "$FAISS_URL" "$FAISS_SHA"
 src="$(cd "$src" && pwd)"
 
+# The binary must run on every CPU the rest of the crate does. On x86-64 FAISS's dynamic
+# dispatch compiles its AVX2 and AVX-512 kernels beside the generic ones and picks by the
+# CPU at run time; elsewhere nothing is baked in past the baseline (NEON on aarch64).
+opt_level=generic
+[ "${target%%-*}" = x86_64 ] && opt_level=dd
+
 cmake_args=(
   -DCMAKE_BUILD_TYPE=Release
   -DCMAKE_INSTALL_PREFIX="$(native "$prefix")"
@@ -147,8 +153,7 @@ cmake_args=(
   -DFAISS_ENABLE_MKL=OFF
   -DFAISS_ENABLE_PYTHON=OFF
   -DFAISS_ENABLE_EXTRAS=OFF
-  # No AVX2 or SVE baked in: the binary must run on every CPU the rest of the crate does.
-  -DFAISS_OPT_LEVEL=generic
+  -DFAISS_OPT_LEVEL="$opt_level"
 )
 generator=()
 [ "$host_os" = windows ] || generator=(-G "${CMAKE_GENERATOR:-Unix Makefiles}")
