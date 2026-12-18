@@ -525,6 +525,14 @@ impl Segment {
             header,
             map,
         };
+        // Searches read OCCURRENCES by key, a few scattered rows a lookup: read-around
+        // would fetch a window about each. Full passes ask for the section themselves.
+        #[cfg(unix)]
+        if let Some(rows) = &segment.occurrences {
+            let _ = segment
+                .map
+                .advise_range(memmap2::Advice::Random, rows.start, rows.len());
+        }
         segment.check_records()?;
         Ok(segment)
     }
@@ -593,6 +601,7 @@ impl Segment {
         cancel: &CancellationToken,
         mut progress: impl FnMut(u64),
     ) -> Result<(), VectorStoreError> {
+        self.read_ahead_occurrences();
         let crcs = &self.map[self.block_crcs.clone()];
         let mut index = 0usize;
         for (kind, section) in &self.blocksummed {
@@ -617,6 +626,14 @@ impl Segment {
             }
         }
         self.check_occurrences(cancel)
+    }
+
+    /// A pass over every OCCURRENCES row: the advice that keeps lookups from reading around
+    /// them would otherwise have it fault one page at a time.
+    fn read_ahead_occurrences(&self) {
+        if let Some(rows) = &self.occurrences {
+            crate::semantic::ivf::prefetch::willneed(&self.map, std::iter::once(rows.clone()));
+        }
     }
 
     /// Every OCCURRENCES row: zero reserved bytes and a known role, a book and hint that
@@ -898,6 +915,7 @@ impl Segment {
     }
 
     pub fn occurrences(&self) -> impl Iterator<Item = super::occurrence::Occurrence> + '_ {
+        self.read_ahead_occurrences();
         let key_len = self.key_len;
         self.occurrences
             .as_ref()
