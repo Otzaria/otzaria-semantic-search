@@ -392,6 +392,43 @@ none sits beside it"; delta נופל ל־`PREVIOUS`) עד ש־`install_ivf` מנ
 מוצא את ה־segment ממסמך הדור, בלי לפתוח את הסט, ומסרב לאינדקס שאינו זה שה־segment נוקב בו.
 מארח שמוריד segment כזה מוריד איתו את האינדקס ומתקין את שניהם ברצף.
 
+### 3.8 אינדקס בקודים קטנים (SQ4, PQ64)
+
+ליד segment **מלא** — שמחזיק `VECTORS` — מותר לפרסם אינדקס קטן יותר מ־IVF-SQ8:
+`build_ivf.py --codes sq4` (`IndexIVFScalarQuantizer`, `QT_4bit`: שני רכיבים בבית, הזוגי בחצי
+הנמוך — 1.57 GB בספרייה האמיתית) או `--codes pq64` (`IndexIVFPQ`, ‏64 תת־quantizers של 8 ביט,
+residual — 0.83 GB), במקום 3.05 GB. אותו קובץ `<id>.ivf.faiss`, אותה טבלת runs, אותו סיבוב
+ואותו `release-ivf`/`install_ivf`; `IvfLayout` קורא את שלושת הסוגים (`"IwSq"`, `"IwPQ"`) מהבתים
+עצמם, ו־`IvfLayout::kind` אומר מה יש בו.
+
+הציונים של הקודים האלה גסים מכדי לדרג לפיהם (recall@10 / @80 מול אמת f32, ‏nprobe 64: SQ4
+0.815 / 0.864, PQ64 0.711 / 0.786), ולכן אינדקס כזה **רק בוחר מועמדים** — בלי קשר
+ל־`set_ivf_rerank` ול־`set_ivf_for_filters`:
+
+- כל slot שהוא מגיע אליו מדורג מתוך `VECTORS`, כמו בסריקה המדויקת (`ranks_through_index`): המועמדים,
+  slots שהמארח נוקב בהם, ו־`decode_slot`.
+- חיפוש מסונן סורק את ה־segment בדיוק (`SegmentSet::ivf_in_use`).
+- מספר המועמדים גדל ככל שהקוד גס יותר (`CodeKind::candidates`): SQ8 ‏`max(4k, k+64)`, SQ4
+  ‏`max(4k, 320)`, PQ64 ‏`max(12k, 1000)`. כך כל השלושה מגיעים ל־recall@10 0.9950 ו־@80 0.992 מול
+  אמת f32 (הסריקה המדויקת ב־int8: 0.9966 / 0.9949).
+- `strip-vectors` מסרב לאינדקס כזה, segment בלי וקטורים שאינדקס כזה לידו אינו נפתח, ודחיסה
+  של סט בלי וקטורים מסרבת לשאת אותו. דחיסה של segments מלאים נושאת אותו כמו את SQ8 — כשכל
+  המקורות על quantizer אחד (`IvfLayout::same_quantizer`: אותו קוד, centroids, טווחים או
+  codebooks של PQ).
+- delta שנבנה עם `--base-index` לוקח את הקוד, ה־quantizer והטווחים או ה־codebooks של ה־base.
+
+**נמדד** (Apple M4, ‏11,532,847 slots, ‏119 שאילתות, ‏top 80, חם, מול הסריקה המדויקת של אותו סט):
+
+| אינדקס | גודל | recall@10 | recall@80 | p50 | p95 |
+|---|---|---|---|---|---|
+| SQ8 + rerank | 3.05 GB | 0.9983 | 0.9975 | 4.85 ms | 5.88 ms |
+| SQ4 | 1.57 GB | 0.9983 | 0.9972 | 3.85 ms | 4.66 ms |
+| PQ64 | 0.83 GB | 0.9983 | 0.9974 | 2.45 ms | 2.89 ms |
+
+הסריקה המדויקת: 43 ms. FAISS מפענח קוד של 4 ביט רכיב אחר רכיב ב־ARM (14.4 ms לחיפוש, מול
+4.7 ל־SQ8), ולכן רשימות SQ4 נסרקות ב־Rust (`SegmentIvf::search`, ‏3.9 ms, אותן תוצאות); את
+SQ8 ו־PQ סורק FAISS.
+
 ## 4. חוזה הזהות — שדה אחר שדה
 
 הזהות היא [`IndexVersion`](../src/semantic/versioning.rs), בשלוש קבוצות — **14 שדות**.

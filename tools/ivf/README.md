@@ -6,6 +6,7 @@ segment: `<id>.oxv` → `<id>.ivf.faiss` and `<id>.ivf.json`.
 ```sh
 python3 tools/ivf/build_ivf.py --segment <id>.oxv --warehouse <dir>                    # a base
 python3 tools/ivf/build_ivf.py --segment <id>.oxv --warehouse <dir> --base-index <base>.ivf.faiss  # a delta
+python3 tools/ivf/build_ivf.py --segment <id>.oxv --warehouse <dir> --codes sq4       # smaller: candidates only
 python3 tools/ivf/build_ivf.py --segment <id>.oxv --decode --out-dir /tmp/x            # testing only
 ```
 
@@ -47,8 +48,34 @@ shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
   so the segment is scanned exactly, when the file's size, magic, `d` or `nlist` is wrong,
   its CRC is not the CRC-32 of the centroid bytes as they lie in the index file, or `R` is
   not orthogonal. Rotated or not, scores are the same inner products.
-- **SQ8 ranges** (`--range`, default `minmax`): FAISS's `rangestat`, e.g. `quantiles:0.001`
-  clips the 0.1% tails of every dimension.
+- **SQ ranges** (`--range`, default `minmax`): FAISS's `rangestat`, e.g. `quantiles:0.001`
+  clips the 0.1% tails of every dimension. Not for `pq64`, nor with `--base-index`, which
+  takes the base's.
+
+## Smaller codes (`--codes`)
+
+`--codes sq8` is the default and the only index a segment can leave its vectors to. For a
+segment that keeps its VECTORS, a smaller index may ship instead:
+
+| `--codes` | index | bytes a vector | real library (11.5M × 256) |
+|---|---|---|---|
+| `sq8` | `IndexIVFScalarQuantizer`, `QT_8bit` | 256 | 3.05 GB |
+| `sq4` | `IndexIVFScalarQuantizer`, `QT_4bit` (two components a byte, the even one low) | 128 | 1.57 GB |
+| `pq64` | `IndexIVFPQ`, 64 sub-quantizers of 8 bits, residual | 64 | 0.83 GB |
+
+Their own scores are too coarse to rank by (recall@10 / @80 against the f32 truth, `nprobe`
+64: SQ4 0.815 / 0.864, PQ64 0.711 / 0.786), so such an index **only picks candidates**: the
+client rescores every one from the segment's VECTORS, hands over more of them the coarser
+the code (`CodeKind::candidates`: SQ8 `max(4k, k + 64)`, SQ4 `max(4k, 320)`, PQ64
+`max(12k, 1000)`), and scans a filtered search exactly — whatever `set_ivf_rerank` and
+`set_ivf_for_filters` say. Rescored so, all three reach recall@10 0.9950 and @80 0.992 against
+the f32 truth (the int8 exact scan: 0.9966 / 0.9949). `strip-vectors` refuses such an index,
+and a vectorless segment beside one does not open. A delta (`--base-index`) takes its
+base's codes, quantizer and SQ ranges or PQ codebooks; `--codes` naming other codes is
+refused. The metadata records `codes`, `index_type`, `qtype` or `pq`, and `scores_alone`.
+Measured through the client on the real library — recall against its exact scan, warm
+latency on an Apple M4 — in `docs/ARTIFACT_CONTRACT.md` §3.8: SQ4 0.9983 / 0.9972 at
+3.9 ms, PQ64 0.9983 / 0.9974 at 2.5 ms, SQ8 with rerank 0.9983 / 0.9975 at 4.9 ms.
 
 ## The vectors
 
@@ -84,7 +111,8 @@ writes the segment's **vectorless** form — no VECTORS, its vectors the index's
 
 ## `<id>.ivf.json`
 
-The faiss version, d, nlist, nprobe, ntotal, qtype, by_residual, the vector source (with the
+The faiss version, the codes (`codes`, `index_type`, `qtype` or `pq`, `scores_alone`), d,
+nlist, nprobe, ntotal, by_residual, the vector source (with the
 warehouse's identity, record count and `warehouse.json` hash, or the codec), the training
 sample, the segment's id, kind, format and library versions, SHA-256 of the segment, the
 index and a delta's base, the list sizes and imbalance factor, timings and peak RSS.
@@ -97,5 +125,6 @@ python3 -m pytest tools/ivf/test_build_ivf.py
 
 Synthetic segments (only the sections the tool reads, every CRC correct) and warehouses:
 the slot → record mapping in both formats, the refusals, ascending ids, byte-identical
-rebuilds, the delta's reuse of the base, and the decoder against a hand computation. They
+rebuilds, the delta's reuse of the base (its codes, ranges and PQ codebooks), the smaller
+codes, and the decoder against a hand computation. They
 skip without faiss.

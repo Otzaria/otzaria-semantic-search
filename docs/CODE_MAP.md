@@ -82,7 +82,7 @@ otzaria-semantic-search/
     │   ├── official_index.rs               # מסלול האפליקציה: סט מותקן + מודל, read-only; מחזיר hits
     │   ├── resolve.rs                      # VectorHit ו-CandidateResolver: הפורט אל השורות החיות של המארח
     │   ├── oxv/                            # פורמט ה-segment: format, codec, writer, reader, kernel, scan
-    │   ├── ivf/                            # אינדקס ה-IVF-SQ8 ליד segment: layout, runs, vectors, strip, faiss
+    │   ├── ivf/                            # אינדקס ה-IVF ליד segment (SQ8, SQ4, PQ): layout, runs, vectors, strip, faiss
     │   ├── segment_set/                    # הסט על המכשיר: install, compact, recover, GC, scrub, retire
     │   ├── manifest.rs                     # מעקב גירסאות קבצים אטומי (JSON)
     │   ├── store.rs                        # Vector DB בזיכרון למסלול הפיתוח (Pre-normalized + Heap)
@@ -473,19 +473,22 @@ otzaria-semantic-search/
     כדי לחסוך קריאות מהזיכרון. כל שאילתה מקבלת את אותן תוצאות שהייתה מקבלת בסריקה נפרדת.
     אצוות גדולות מתחלקות לקבוצות כדי להגביל את הזיכרון הדרוש למועמדים.
     `scan_ivf` — segments עם אינדקס IVF דרכו, השאר בסריקה; כל slot של segment כזה מדורג
-    בסקאלה של האינדקס (`SlotRanker`: slots שמסנן אוסף ו-slots שהמארח נוקב בהם), וסריקה
-    מדויקת מסרבת ל-segment בלי וקטורים.
+    בסקאלה של האינדקס (`SlotRanker`: slots שמסנן אוסף ו-slots שהמארח נוקב בהם), חוץ
+    מ-rerank ומאינדקס בקודים גסים מ-SQ8, שבהם segment מלא מדורג מ-`VECTORS`
+    (`ranks_through_index`); סריקה מדויקת מסרבת ל-segment בלי וקטורים.
 
 * [`src/semantic/ivf/`](../src/semantic/ivf/mod.rs) — **אינדקס ה-IVF שליד segment.**
-  - `layout` — קובץ ה-FAISS נקרא במקומו: רשימות, centroids, טווחי SQ8, ראש הקובץ
-    (`fingerprint`), ציון ופענוח של קוד.
+  - `layout` — קובץ ה-FAISS נקרא במקומו (`IwSq` של 8 או 4 ביט, `IwPQ`): רשימות, centroids,
+    טווחי SQ או codebooks של PQ, ראש הקובץ (`fingerprint`), ציון ופענוח של קוד; `CodeKind` —
+    האם הקודים מדרגים לבדם (`scores_alone`) וכמה מועמדים לבקש (`candidates`).
   - `runs` — `<id>.ivf.runs` גרסה 2: ה-runs של כל ספר ברשימות, והרשימה של כל slot.
   - `vectors` — `IvfVectors`: slot בודד נמצא (רשימה + חיפוש בינארי ב-ids), מדורג ומפוענח;
     `index_query` הוא המקום היחיד שבו שאילתה הופכת לשאילתת האינדקס (`R·q` תחת סיבוב,
     `<id>.ivf.rot`), ו-`decode` מחזיר ב-`Rᵀ`.
   - `strip` — `strip_beside`: segment בלי וקטורים, עם האינדקס וטבלת runs משלו
     (`strip-vectors` ב-CLI).
-  - `faiss` ו-`SegmentIvf` (feature `faiss-ivf`) — החיפוש עצמו, nprobe 64.
+  - `faiss` ו-`SegmentIvf` (feature `faiss-ivf`) — החיפוש עצמו, nprobe 64; רשימות SQ4 נסרקות
+    ב-Rust.
 
 * [`src/semantic/segment_set/`](../src/semantic/segment_set/mod.rs) — **הסט על המכשיר.**
   - `SegmentSet::open` — שחזור כשה-lock פנוי, ואז הדור ש-`CURRENT` מונה, או `PREVIOUS`;
