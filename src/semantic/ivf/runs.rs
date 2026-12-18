@@ -231,8 +231,10 @@ impl Runs {
             )));
         }
         let book_start: Box<[u64]> = map[HEADER_LEN..runs_at]
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b))
             .collect();
         if book_start[0] != 0
             || book_start[book_count] != run_count
