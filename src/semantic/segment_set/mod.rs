@@ -35,6 +35,8 @@
 mod compact;
 mod files;
 mod install;
+#[cfg(all(test, feature = "faiss-ivf"))]
+mod ivf_tests;
 mod retry;
 mod space;
 #[cfg(test)]
