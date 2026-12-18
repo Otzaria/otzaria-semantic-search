@@ -121,6 +121,46 @@ jobs:
       - name: Build Release
         run: cargo build --release --all-targets
 
+  # The IVF index's FAISS link (feature `faiss-ivf`). FAISS and OpenBLAS are built from
+  # their pinned tags by tools/faiss/build_faiss.sh; the prefix is cached on the script's
+  # hash, so changing a pin or a flag rebuilds it.
+  faiss-ivf:
+    name: FAISS IVF (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: faiss-ivf
+
+      - name: Cache the FAISS prefix
+        id: faiss-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/faiss
+          key: faiss-${{ runner.os }}-${{ hashFiles('tools/faiss/build_faiss.sh') }}
+
+      - name: Build FAISS
+        if: steps.faiss-cache.outputs.cache-hit != 'true'
+        run: tools/faiss/build_faiss.sh --prefix "$RUNNER_TEMP/faiss" --work "$RUNNER_TEMP/faiss-work"
+
+      - name: Clippy (faiss-ivf)
+        run: cargo clippy --all-targets --features faiss-ivf -- -D warnings
+        env:
+          OTZARIA_FAISS_DIR: ${{ runner.temp }}/faiss
+
+      - name: Test (faiss-ivf)
+        run: cargo test --lib --tests --features faiss-ivf
+        env:
+          OTZARIA_FAISS_DIR: ${{ runner.temp }}/faiss
+
   # Separate job, on all three runners. Nothing native is built here — ONNX Runtime is
   # a shared library the backend loads at run time, never links — so what differs by
   # platform is exactly what this job exercises: finding that library, loading it and

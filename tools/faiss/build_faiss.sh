@@ -100,11 +100,12 @@ case "$os" in
     blas="$prefix/lib/libopenblas.a"
     if [ ! -f "$blas" ]; then
       checkout "$work/openblas" "$OPENBLAS_TAG" "$OPENBLAS_URL" "$OPENBLAS_SHA"
-      # DYNAMIC_ARCH: kernels for every x86 generation, picked at run time.
-      make -C "$work/openblas" -j"$jobs" NOFORTRAN=1 C_LAPACK=1 NO_SHARED=1 \
-        USE_THREAD=0 USE_OPENMP=0 DYNAMIC_ARCH=1 libs netlib >"$work/openblas.log" 2>&1 ||
-        { tail -40 "$work/openblas.log" >&2; exit 1; }
-      make -C "$work/openblas" PREFIX="$prefix" NO_SHARED=1 install >>"$work/openblas.log" 2>&1
+      # LAPACK in C (no Fortran), static, serial. DYNAMIC_ARCH: kernels for every CPU
+      # generation, picked at run time.
+      blas_flags=(NOFORTRAN=1 C_LAPACK=1 NO_SHARED=1 USE_THREAD=0 USE_OPENMP=0 DYNAMIC_ARCH=1)
+      { make -C "$work/openblas" -j"$jobs" "${blas_flags[@]}" libs netlib &&
+        make -C "$work/openblas" "${blas_flags[@]}" PREFIX="$prefix" install; } \
+        >"$work/openblas.log" 2>&1 || { tail -40 "$work/openblas.log" >&2; exit 1; }
     fi
     cmake_args+=(-DBLAS_LIBRARIES="$blas" -DLAPACK_LIBRARIES="$blas")
     ;;
