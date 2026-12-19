@@ -1,6 +1,6 @@
 //! The IVF indexes of a base and a delta, published and installed as a release's are: the
 //! CLI plans, embeds and assembles both under a fitted rotation, `tools/ivf/build_ivf.py`
-//! indexes the base from the warehouse and the delta on the base's quantizer, and
+//! indexes the base from the warehouse and the delta on the base's centroids, and
 //! `release-ivf` names each in its release's manifest; a client installs the segments,
 //! then each index with `install_ivf`, which builds its runs table. The set's searches
 //! through them answer as its exact scan.
@@ -310,7 +310,7 @@ fn install(set: &Path, dir: &str) {
 }
 
 /// What the publisher does after assembling: `build_ivf.py` indexes the release's segment
-/// from the warehouse — a delta on its base's quantizer — and `release-ivf` names the index
+/// from the warehouse — a delta on its base's centroids — and `release-ivf` names the index
 /// in the release's manifest. The index's path.
 fn publish_ivf(python: &str, release: &str, warehouse: &str, base_index: Option<&Path>) -> PathBuf {
     let segment = Path::new(release).join(SEGMENT_FILE);

@@ -730,8 +730,8 @@ impl IvfLayout {
 
     /// CRC-32 of what the index was trained to and holds: its centroids, its quantizer's
     /// ranges or sub-quantizer centroids and every list's length — and, for codes other than
-    /// SQ8, their kind. A delta built on its base's quantizer differs from the base in its
-    /// lengths; another training, in all of them.
+    /// SQ8, their kind. A delta built with `--base-index` differs from the base in its
+    /// lengths and, under SQ8, its ranges; another training, in all of them.
     pub fn fingerprint(&self) -> u32 {
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&self.map[self.centroids.clone()]);
