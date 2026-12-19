@@ -40,6 +40,7 @@ pub mod cancellation;
 pub mod config;
 pub mod distribution;
 pub mod errors;
+mod file_lock;
 pub mod hybrid;
 pub mod semantic;
 pub mod telemetry;
