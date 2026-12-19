@@ -1,0 +1,4 @@
+# tools/ivf/build_ivf.py and its tests.
+faiss-cpu==1.16.1
+numpy
+pytest

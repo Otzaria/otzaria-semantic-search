@@ -1,0 +1,30 @@
+# The basics on Linux and Windows for IVF branches: the crate builds with `faiss-ivf`, and
+# its non-residual SQ8 tests (FAISS search, base + delta, filtered searches, compaction
+# carrying codes, vectorless sets) and tools/ivf's pytest pass. The full suite runs in
+# ci.yml and, for these branches, on a developer's Mac.
+name: IVF smoke
+
+on:
+  push:
+    branches: [ "ivf-**" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    uses: ./.github/workflows/faiss-ivf-build.yml
+    with:
+      os: ubuntu-latest
+      target: x86_64-unknown-linux-gnu
+      test-args: "--lib -- non_residual"
+      pytest: true
+
+  windows:
+    uses: ./.github/workflows/faiss-ivf-build.yml
+    with:
+      os: windows-latest
+      target: x86_64-pc-windows-msvc
+      test-args: "--lib -- non_residual"
+      pytest: true
