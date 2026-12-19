@@ -1644,6 +1644,7 @@ mod tests {
             &InstallExpectation {
                 identity: report.manifest.identity.clone(),
                 published_manifest_sha256: Some(report.manifest_sha256.clone()),
+                update_from_identity_digest: None,
             },
             &CancellationToken::new(),
         )

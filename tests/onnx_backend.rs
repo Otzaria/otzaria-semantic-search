@@ -351,6 +351,7 @@ mod with_the_backend {
             &InstallExpectation {
                 identity,
                 published_manifest_sha256: None,
+                update_from_identity_digest: None,
             },
             &CancellationToken::new(),
         )

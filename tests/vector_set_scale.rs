@@ -219,6 +219,7 @@ fn install(dir: &Path, segment: &Path, manifest: &ReleaseManifest) -> Duration {
         &InstallExpectation {
             identity: identity(),
             published_manifest_sha256: None,
+            update_from_identity_digest: None,
         },
         &CancellationToken::new(),
     )
