@@ -438,6 +438,63 @@ fn update_only_base_checks_the_set_under_the_install_lock() {
 }
 
 #[test]
+fn update_only_install_accepts_a_newer_eligible_base_and_then_a_delta() {
+    let work = TempDir::new("set_update_only_advances");
+    let dir = work.join("vectors");
+    let base29 = release(&work, &v29(), None);
+    let base30 = release(&work, &v30(), None);
+    install(&dir, &base29).unwrap();
+    let mut expected = expectation();
+    expected.update_from_identity_digest = Some(
+        SegmentSet::open_without_recovery(&dir)
+            .unwrap()
+            .info()
+            .identity_digest
+            .clone(),
+    );
+
+    // The host observed 29; another writer has advanced to 30, still below 31.
+    install(&dir, &base30).unwrap();
+    let mut v31 = v30();
+    v31.version = 31;
+    let base31 = release(&work, &v31, None);
+    let report = install_package(
+        &dir,
+        &InstallSource {
+            segment: &base31.0,
+            manifest_json: &base31.1,
+        },
+        &expected,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(report.library_version, 31);
+    assert!(!report.already_applied);
+
+    let mut v32 = v31.clone();
+    v32.version = 32;
+    let delta32 = release(&work, &v32, Some(&v31));
+    let report = install_package(
+        &dir,
+        &InstallSource {
+            segment: &delta32.0,
+            manifest_json: &delta32.1,
+        },
+        &expected,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(report.library_version, 32);
+    assert_eq!(report.segments, 2);
+    let set = SegmentSet::open(&dir).unwrap();
+    assert_eq!(set.info().library_version, 32);
+    assert_eq!(
+        everything(&set, 1).keys().copied().collect::<BTreeSet<_>>(),
+        v32.keys().into_iter().map(key).collect()
+    );
+}
+
+#[test]
 fn a_delta_with_a_gap_another_epoch_or_no_base_is_refused() {
     let work = TempDir::new("set_gap");
     let dir = work.join("vectors");
