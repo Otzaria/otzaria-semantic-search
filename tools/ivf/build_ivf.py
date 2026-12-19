@@ -3,7 +3,7 @@
 (+ `<id>.ivf.rot` with --rotate).
 
 The index is `IndexIVFScalarQuantizer(IndexFlatIP(d), d, nlist, QT_8bit, METRIC_INNER_PRODUCT)`
-with residual encoding, one entry per slot, id = slot, added in ascending slot order so ids
+with residual encoding (--no-residual codes the vectors themselves), one entry per slot, id = slot, added in ascending slot order so ids
 ascend inside every inverted list (clients rely on that). Clients map it with
 `IO_FLAG_MMAP_IFC`.
 
@@ -442,16 +442,19 @@ def require_faiss():
 
 
 def new_index(faiss, d: int, nlist: int, value_range: tuple[str, float] = ("minmax", 0.0),
-              codes: str = "sq8"):
+              codes: str = "sq8", by_residual: bool = True):
     quantizer = faiss.IndexFlatIP(d)
     if codes == "pq64":
         if d % PQ_M:
             raise BuildError(f"pq64 splits a vector into {PQ_M} parts, and the width {d} does not divide")
-        return faiss.IndexIVFPQ(quantizer, d, nlist, PQ_M, PQ_NBITS, faiss.METRIC_INNER_PRODUCT)
-    qtype = {"sq8": faiss.ScalarQuantizer.QT_8bit, "sq4": faiss.ScalarQuantizer.QT_4bit}[codes]
-    index = faiss.IndexIVFScalarQuantizer(quantizer, d, nlist, qtype, faiss.METRIC_INNER_PRODUCT)
-    index.sq.rangestat = getattr(faiss.ScalarQuantizer, "RS_" + value_range[0])
-    index.sq.rangestat_arg = value_range[1]
+        index = faiss.IndexIVFPQ(quantizer, d, nlist, PQ_M, PQ_NBITS, faiss.METRIC_INNER_PRODUCT)
+    else:
+        qtype = {"sq8": faiss.ScalarQuantizer.QT_8bit, "sq4": faiss.ScalarQuantizer.QT_4bit}[codes]
+        index = faiss.IndexIVFScalarQuantizer(quantizer, d, nlist, qtype, faiss.METRIC_INNER_PRODUCT)
+        index.sq.rangestat = getattr(faiss.ScalarQuantizer, "RS_" + value_range[0])
+        index.sq.rangestat_arg = value_range[1]
+    # Before training: the ranges or codebooks are trained on what is coded.
+    index.by_residual = by_residual
     return index
 
 
@@ -524,8 +527,8 @@ def base_segment(base_path: Path, segment) -> dict | None:
 
 
 def from_base(faiss, base_path: Path, d: int, nlist: int | None, codes: str | None = None):
-    """An empty index with the base's code, trained quantizer and SQ ranges or PQ codebooks,
-    and the code's name."""
+    """An empty index with the base's code, residual encoding, trained quantizer and SQ ranges
+    or PQ codebooks, and the code's name."""
     base = faiss.read_index(str(base_path), faiss.IO_FLAG_MMAP_IFC)
     base_codes = codes_of(faiss, base)
     if base_codes is None:
@@ -536,9 +539,9 @@ def from_base(faiss, base_path: Path, d: int, nlist: int | None, codes: str | No
         raise BuildError(f"{base_path}: dimension {base.d}, the segment's is {d}")
     if nlist is not None and nlist != base.nlist:
         raise BuildError(f"{base_path}: nlist {base.nlist}, --nlist {nlist}")
-    if base.metric_type != faiss.METRIC_INNER_PRODUCT or not base.by_residual or not base.is_trained:
-        raise BuildError(f"{base_path}: not a trained residual inner-product index")
-    index = new_index(faiss, d, base.nlist, codes=base_codes)
+    if base.metric_type != faiss.METRIC_INNER_PRODUCT or not base.is_trained:
+        raise BuildError(f"{base_path}: not a trained inner-product index")
+    index = new_index(faiss, d, base.nlist, codes=base_codes, by_residual=bool(base.by_residual))
     index.quantizer.add(faiss.downcast_index(base.quantizer).reconstruct_n(0, base.nlist))
     if base_codes == "pq64":
         faiss.copy_array_to_vector(faiss.vector_to_array(base.pq.centroids), index.pq.centroids)
@@ -633,6 +636,8 @@ def build(args) -> dict:
             raise BuildError("--rotate with --base-index: a delta takes its base's rotation")
         if args.range is not None:
             raise BuildError("--range with --base-index: a delta takes its base's ranges")
+        if args.no_residual:
+            raise BuildError("--no-residual with --base-index: a delta takes its base's encoding")
         built_for = base_segment(args.base_index, segment)
         index, matrix, codes = from_base(faiss, args.base_index, d, args.nlist, args.codes)
         nlist = index.nlist
@@ -646,7 +651,7 @@ def build(args) -> dict:
         codes = args.codes or "sq8"
         if codes == "pq64" and args.range is not None:
             raise BuildError("--range sets a scalar quantizer's ranges, and pq64 has none")
-        index = new_index(faiss, d, nlist, args.range or ("minmax", 0.0), codes)
+        index = new_index(faiss, d, nlist, args.range or ("minmax", 0.0), codes, not args.no_residual)
         index.cp.seed = args.seed
         if args.rotate is not None:
             matrix = rotation(args.rotate, d)
@@ -697,6 +702,7 @@ def build(args) -> dict:
     faiss.write_index(index, str(partial))
     timings["write_s"] = time.time() - t
     crc = centroid_crc(faiss, index)
+    by_residual = bool(index.by_residual)
     del index
     t = time.time()
     sizes = check_written(faiss, partial, n, d, nlist)
@@ -727,7 +733,7 @@ def build(args) -> dict:
         "qtype": {"sq8": "QT_8bit", "sq4": "QT_4bit"}.get(codes),
         "pq": {"M": PQ_M, "nbits": PQ_NBITS} if codes == "pq64" else None,
         "scores_alone": codes == "sq8",
-        "by_residual": True,
+        "by_residual": by_residual,
         "range": None if codes == "pq64" else "base" if args.base_index
         else {"stat": value_range[0], "arg": value_range[1]},
         "rotation": None if matrix is None else {"file": out_rot.name, "seed": args.rotate,
@@ -791,6 +797,9 @@ def parse(argv=None):
                              "pq64, whose candidates the client rescores (default with --base-index: the base's)")
     parser.add_argument("--range", type=parse_range, metavar="STAT[:ARG]",
                         help="the SQ value range: minmax (default), optim, quantiles:0.001, meanstd:3")
+    parser.add_argument("--no-residual", action="store_true",
+                        help="code each vector itself, not its offset from its list's centroid "
+                             "(a delta built with --base-index takes its base's encoding)")
     parser.add_argument("--chunk", type=int, default=CHUNK, help="vectors per add")
     parser.add_argument("--force", action="store_true", help="replace existing outputs")
     args = parser.parse_args(argv)

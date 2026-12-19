@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::semantic::chunk_key::ChunkKey;
-use crate::semantic::ivf::faiss::{write_test_index, write_test_index_of, write_test_index_on};
+use crate::semantic::ivf::faiss::{
+    write_test_index, write_test_index_non_residual, write_test_index_of, write_test_index_on,
+};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::ivf::sidecar_paths;
@@ -160,6 +162,8 @@ enum Index<'a> {
     Trained(usize),
     /// Trained on the segment's own vectors, of the factory's description — `IVF16,PQ8`.
     Described(&'a str),
+    /// Trained on the segment's own vectors, `nlist` lists, coding the vectors themselves.
+    NonResidual(usize),
     /// On the quantizer of the index at this path: a delta's `--base-index`.
     On(&'a Path),
 }
@@ -172,6 +176,10 @@ fn index_beside(segment: &Segment, how: Index<'_>) {
         Index::Described(description) => {
             let vectors = vectors(segment);
             write_test_index_of(&index, DIM, description, &vectors, &vectors);
+        }
+        Index::NonResidual(nlist) => {
+            let vectors = vectors(segment);
+            write_test_index_non_residual(&index, DIM, nlist, &vectors, &vectors);
         }
         Index::On(base) => write_test_index_on(&index, base, &vectors(segment)),
     }
@@ -344,6 +352,27 @@ fn a_delta_indexed_on_its_base_s_quantizer_answers_as_the_scan() {
     assert!(delta.exists());
 }
 
+/// A base coding its vectors themselves, not their offsets from their lists' centroids, and
+/// a delta on its quantizer and ranges: FAISS's searches and the runs' filtered ones score
+/// both as the scan does.
+#[test]
+fn a_non_residual_base_and_a_delta_on_its_quantizer_answer_as_the_scan() {
+    let work = TempDir::new("ivf_set_non_residual");
+    let (dir, base, _) = installed(&work);
+    {
+        let set = SegmentSet::open(&dir).unwrap();
+        index_beside(&set.segments()[0], Index::NonResidual(NLIST));
+        index_beside(&set.segments()[1], Index::On(&sidecar_paths(&base).0));
+        for segment in set.segments() {
+            let layout = IvfLayout::open(&sidecar_paths(segment.path()).0).unwrap();
+            assert!(!layout.by_residual());
+        }
+    }
+    let mut set = SegmentSet::open(&dir).unwrap();
+    assert_eq!(set.ivf_segments(), 2);
+    check_set(&mut set, 5, ON_BASE);
+}
+
 #[test]
 fn a_delta_without_an_index_is_scanned_beside_its_indexed_base() {
     let work = TempDir::new("ivf_set_bare_delta");
@@ -410,11 +439,23 @@ fn scored(hits: &[VectorHit]) -> Vec<(ChunkKey, u32)> {
 /// theirs did. The old indexes go with their generation.
 #[test]
 fn a_compaction_carries_indexes_on_one_quantizer_over_to_its_segment() {
-    let work = TempDir::new("ivf_set_carry");
+    carries_over("ivf_set_carry", Index::Trained(NLIST));
+}
+
+/// [`a_compaction_carries_indexes_on_one_quantizer_over_to_its_segment`] for codes of the
+/// vectors themselves: the carried index codes them so too.
+#[test]
+fn a_compaction_carries_non_residual_indexes_over_to_its_segment() {
+    carries_over("ivf_set_carry_non_residual", Index::NonResidual(NLIST));
+}
+
+fn carries_over(name: &str, base_index: Index<'_>) {
+    let residual = !matches!(base_index, Index::NonResidual(_));
+    let work = TempDir::new(name);
     let (dir, base, delta) = installed(&work);
     {
         let set = SegmentSet::open(&dir).unwrap();
-        index_beside(&set.segments()[0], Index::Trained(NLIST));
+        index_beside(&set.segments()[0], base_index);
         index_beside(&set.segments()[1], Index::On(&sidecar_paths(&base).0));
     }
     let queries: Vec<Vec<f32>> = (0..4).map(|seed| Random(40 + seed).unit(DIM)).collect();
@@ -435,6 +476,8 @@ fn a_compaction_carries_indexes_on_one_quantizer_over_to_its_segment() {
     let mut set = SegmentSet::open(&dir).unwrap();
     assert_eq!(set.segments().len(), 1);
     assert_eq!(set.ivf_segments(), 1, "the index is carried over");
+    let carried = IvfLayout::open(&sidecar_paths(set.segments()[0].path()).0).unwrap();
+    assert_eq!(carried.by_residual(), residual);
     assert_eq!(search(&set), before);
     let live = set.info().slots_live as usize;
     let (exact, via_ivf) = both(&mut set, &queries[0], None, live);

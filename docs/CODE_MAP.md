@@ -482,7 +482,8 @@ otzaria-semantic-search/
 
 * [`src/semantic/ivf/`](../src/semantic/ivf/mod.rs) — **אינדקס ה-IVF שליד segment.**
   - `layout` — קובץ ה-FAISS נקרא במקומו (`IwSq` של 8 או 4 ביט, `IwPQ`): רשימות, centroids,
-    טווחי SQ או codebooks של PQ, ראש הקובץ (`fingerprint`), ציון ופענוח של קוד; `CodeKind` —
+    טווחי SQ או codebooks של PQ, ראש הקובץ (`fingerprint`), ציון ופענוח של קוד — עם ה-centroid
+    של הרשימה או בלעדיו (`by_residual`, כפי שנקרא מהאינדקס); `CodeKind` —
     האם הקודים מדרגים לבדם (`scores_alone`) וכמה מועמדים לבקש (`candidates`).
   - `runs` — `<id>.ivf.runs` גרסה 2: ה-runs של כל ספר ברשימות, והרשימה של כל slot. `open`
     קורא את ה-header ואת תחילות הספרים; `verify` — ה-CRC, כל run וכל רשימה (בהתקנה,

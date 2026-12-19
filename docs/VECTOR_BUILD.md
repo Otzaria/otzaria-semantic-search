@@ -359,7 +359,8 @@ builds the runs table to know), and records the index's SHA-256, size and `nlist
 with `--rotation`, the `.ivf.rot` of an index built with `--rotate`; for a delta, the base
 whose quantizer it reused, from the build's `.ivf.json`. A delta should reuse the published
 base's quantizer (`--base-index`): its codes are then the ones that base would hold, and it
-is not clustered on its own few vectors. Publish `<id>.ivf.faiss` (and `.ivf.rot`) beside
+is not clustered on its own few vectors; it takes the base's encoding too, residual or
+(`--no-residual`) not. Publish `<id>.ivf.faiss` (and `.ivf.rot`) beside
 the segment's files; the runs table is not published. A client installs the segment and the
 downloaded index together with `install_package_with_ivf`: the index is checked against the
 manifest and the segment, its runs table is built there (about 0.1 s for the 11.5M-slot

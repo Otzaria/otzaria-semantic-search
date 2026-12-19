@@ -51,6 +51,11 @@ shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
 - **SQ ranges** (`--range`, default `minmax`): FAISS's `rangestat`, e.g. `quantiles:0.001`
   clips the 0.1% tails of every dimension. Not for `pq64`, nor with `--base-index`, which
   takes the base's.
+- **Non-residual codes** (`--no-residual`, off by default): `by_residual = False`, set before
+  training, so the codes and their SQ ranges are of each vector itself, not of its offset
+  from its list's centroid. A list then only picks which codes are read. A delta built with
+  `--base-index` takes its base's encoding (with `--no-residual` it is refused); the flag
+  is recorded as `by_residual` in `.ivf.json`, and clients read it from the index itself.
 
 ## Smaller codes (`--codes`)
 

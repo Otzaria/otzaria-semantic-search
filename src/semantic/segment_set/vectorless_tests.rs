@@ -4,7 +4,9 @@
 use super::files::{sha256_hex, write_pointer};
 use super::*;
 use crate::semantic::chunk_key::ChunkKey;
-use crate::semantic::ivf::faiss::{write_test_index, write_test_index_trained_on};
+use crate::semantic::ivf::faiss::{
+    write_test_index, write_test_index_non_residual, write_test_index_trained_on,
+};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::ivf::sidecar_paths;
@@ -97,8 +99,9 @@ fn releases(work: &TempDir) -> [(PathBuf, String); 2] {
 }
 
 /// The base and delta installed at `dir`, an IVF index and runs table beside the base —
-/// and, `delta_indexed`, beside the delta, on the base's quantizer.
-fn full_set(work: &TempDir, dir: &Path, delta_indexed: bool) {
+/// and, `delta_indexed`, beside the delta, on the base's quantizer — coding residuals or,
+/// not `residual`, the vectors themselves.
+fn full_set(work: &TempDir, dir: &Path, delta_indexed: bool, residual: bool) {
     for (segment, manifest) in releases(work) {
         install_package(
             dir,
@@ -118,13 +121,19 @@ fn full_set(work: &TempDir, dir: &Path, delta_indexed: bool) {
     let base = &set.segments()[0];
     let vectors = decoded(base);
     let (index, runs) = sidecar_paths(base.path());
-    write_test_index(&index, DIM, NLIST, &vectors);
+    let write = if residual {
+        write_test_index_trained_on
+    } else {
+        write_test_index_non_residual
+    };
+    write(&index, DIM, NLIST, &vectors, &vectors);
     let layout = IvfLayout::open(&index).unwrap();
+    assert_eq!(layout.by_residual(), residual);
     build_runs(&layout, base).unwrap().write(&runs).unwrap();
     if delta_indexed {
         let delta = &set.segments()[1];
         let (index, runs) = sidecar_paths(delta.path());
-        write_test_index_trained_on(&index, DIM, NLIST, &vectors, &decoded(delta));
+        write(&index, DIM, NLIST, &vectors, &decoded(delta));
         let layout = IvfLayout::open(&index).unwrap();
         build_runs(&layout, delta).unwrap().write(&runs).unwrap();
     }
@@ -181,13 +190,13 @@ struct Pair {
 }
 
 fn pair(name: &str) -> Pair {
-    pair_with(name, false)
+    pair_with(name, false, true)
 }
 
-fn pair_with(name: &str, delta_indexed: bool) -> Pair {
+fn pair_with(name: &str, delta_indexed: bool, residual: bool) -> Pair {
     let work = TempDir::new(name);
     let (full_dir, vectorless_dir) = (work.join("full"), work.join("vectorless"));
-    full_set(&work, &full_dir, delta_indexed);
+    full_set(&work, &full_dir, delta_indexed, residual);
     vectorless_copy(&full_dir, &vectorless_dir);
     let full = SegmentSet::open(&full_dir).unwrap();
     let vectorless = SegmentSet::open(&vectorless_dir).unwrap();
@@ -229,7 +238,17 @@ fn scans(
 
 #[test]
 fn every_search_of_a_vectorless_base_answers_as_the_full_one() {
-    let pair = pair("vectorless_searches");
+    every_search_answers_as_the_full_one(pair("vectorless_searches"));
+}
+
+/// [`every_search_of_a_vectorless_base_answers_as_the_full_one`], its codes of the vectors
+/// themselves.
+#[test]
+fn every_search_of_a_non_residual_vectorless_base_answers_as_the_full_one() {
+    every_search_answers_as_the_full_one(pair_with("vectorless_searches_nr", false, false));
+}
+
+fn every_search_answers_as_the_full_one(pair: Pair) {
     let cancel = CancellationToken::new();
     let quoting: BookSet = ["id:new"].into_iter().collect();
     let filters: Vec<Option<BookSet>> = vec![
@@ -378,7 +397,23 @@ fn a_vectorless_set_whose_indexes_cannot_be_carried_over_is_not_compacted() {
 /// alike, whose index is carried over too.
 #[test]
 fn a_vectorless_set_compacts_into_a_vectorless_segment_with_its_codes_carried_over() {
-    let pair = pair_with("vectorless_compact", true);
+    compacts_with_codes_carried_over(pair_with("vectorless_compact", true, true));
+}
+
+/// [`a_vectorless_set_compacts_into_a_vectorless_segment_with_its_codes_carried_over`], its
+/// codes of the vectors themselves.
+#[test]
+fn a_non_residual_vectorless_set_compacts_with_its_codes_carried_over() {
+    compacts_with_codes_carried_over(pair_with("vectorless_compact_nr", true, false));
+}
+
+fn compacts_with_codes_carried_over(pair: Pair) {
+    let by_residual = |set: &SegmentSet| {
+        IvfLayout::open(&sidecar_paths(set.segments()[0].path()).0)
+            .unwrap()
+            .by_residual()
+    };
+    let residual = by_residual(&pair.full);
     let (full_dir, vectorless_dir) = (pair.full_dir.clone(), pair.vectorless_dir.clone());
     drop(pair.full);
     drop(pair.vectorless);
@@ -398,6 +433,10 @@ fn a_vectorless_set_compacts_into_a_vectorless_segment_with_its_codes_carried_ov
     assert!(full.segments()[0].has_vectors());
     assert!(!vectorless.segments()[0].has_vectors());
     assert_eq!((full.ivf_segments(), vectorless.ivf_segments()), (1, 1));
+    assert_eq!(
+        (by_residual(&full), by_residual(&vectorless)),
+        (residual, residual)
+    );
     assert_ne!(
         full.segments()[0].segment_id(),
         vectorless.segments()[0].segment_id()

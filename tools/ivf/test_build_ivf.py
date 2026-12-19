@@ -379,6 +379,40 @@ def test_a_delta_reuses_the_base_quantizer_and_ranges(tmp_path):
     assert meta["segment"]["kind"] == "delta"
 
 
+def test_a_non_residual_base_codes_the_vectors_and_its_delta_inherits_it(tmp_path):
+    wh, seg, x, shas, vectors = build_from_warehouse(tmp_path, n=3000, records=4000)
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--no-residual",
+               "--out-dir", tmp_path / "base") == 0
+    base_path = tmp_path / "base/seg.ivf.faiss"
+    base = load(base_path)
+    assert not base.by_residual and json.loads((tmp_path / "base/seg.ivf.json").read_text())["by_residual"] is False
+    # Each code decodes to its vector alone, with no centroid added.
+    sq = base.sq
+    for list_no in range(16):
+        ids = ivf.list_ids(faiss, base)[list_no]
+        codes = list_codes(base, list_no).reshape(len(ids), base.code_size)
+        if len(ids):
+            decoded = sq.decode(codes)
+            assert np.abs(decoded - x[ids]).max() < 0.02
+    _, found = base.search(x, 1)
+    assert np.mean(found[:, 0] == np.arange(3000)) > 0.99
+    delta = segment_over(tmp_path, shas, np.arange(3990, 4000), 16, name="delta.oxv", flags=ivf.FLAG_DELTA)
+    assert run("--segment", delta, "--warehouse", wh, "--base-index", base_path,
+               "--out-dir", tmp_path / "delta") == 0
+    small = load(tmp_path / "delta/delta.ivf.faiss")
+    assert not small.by_residual
+    np.testing.assert_array_equal(faiss.vector_to_array(small.sq.trained), faiss.vector_to_array(base.sq.trained))
+    rebuilt = faiss.read_index(str(base_path))
+    rebuilt.reset()
+    rebuilt.add_with_ids(vectors[3990:4000], np.arange(10, dtype=np.int64))
+    for list_no in range(16):
+        np.testing.assert_array_equal(list_codes(small, list_no), list_codes(rebuilt, list_no))
+    assert json.loads((tmp_path / "delta/delta.ivf.json").read_text())["by_residual"] is False
+    with pytest.raises(ivf.BuildError, match="takes its base's encoding"):
+        ivf.build(ivf.parse(["--segment", str(delta), "--warehouse", str(wh), "--base-index", str(base_path),
+                             "--no-residual", "--out-dir", str(tmp_path / "d")]))
+
+
 def test_a_delta_refuses_a_base_of_another_nlist_or_width(tmp_path):
     wh, seg, _, shas, _ = build_from_warehouse(tmp_path)
     assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--out-dir", tmp_path / "base") == 0

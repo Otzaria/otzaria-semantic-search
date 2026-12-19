@@ -119,6 +119,17 @@ mod sys {
         ) -> c_int;
         pub fn faiss_write_index_fname(idx: *const FaissIndex, fname: *const c_char) -> c_int;
         pub fn faiss_Index_reset(index: *mut FaissIndex) -> c_int;
+        pub fn faiss_IndexFlatIP_new_with(p_index: *mut *mut FaissIndex, d: idx_t) -> c_int;
+        pub fn faiss_IndexIVFScalarQuantizer_new_with_metric(
+            p_index: *mut *mut FaissIndex,
+            quantizer: *mut FaissIndex,
+            d: usize,
+            nlist: usize,
+            qt: c_int,
+            metric: c_int,
+            encode_residual: c_int,
+        ) -> c_int;
+        pub fn faiss_IndexIVFScalarQuantizer_set_own_fields(index: *mut FaissIndex, own: c_int);
     }
 }
 
@@ -602,12 +613,9 @@ pub(crate) fn write_test_index_of(
     train: &[f32],
     vectors: &[f32],
 ) {
-    let n = vectors.len() / dim;
     let description = CString::new(description).unwrap();
-    let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
-    let fname = path_cstring(path).unwrap();
     let mut raw = std::ptr::null_mut();
-    // SAFETY: every buffer is as long as the call is told; the index is freed below.
+    // SAFETY: the index is handed to `train_add_write`, which frees it.
     unsafe {
         check(sys::faiss_index_factory(
             &mut raw,
@@ -616,6 +624,80 @@ pub(crate) fn write_test_index_of(
             sys::METRIC_INNER_PRODUCT,
         ))
         .unwrap();
+        train_add_write(raw, dim, train, vectors, path);
+    }
+}
+
+/// An empty `IVF{nlist},SQ8` inner-product index whose codes are of the vectors themselves
+/// (`by_residual` false), not of their offsets from their lists' centroids: what the build
+/// tool makes with `--no-residual`. The caller frees it.
+#[cfg(test)]
+pub(crate) fn new_test_index_non_residual(dim: usize, nlist: usize) -> *mut sys::FaissIndex {
+    const QT_8BIT: c_int = 0;
+    let (mut quantizer, mut raw) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: the index takes the quantizer and frees it with itself.
+    unsafe {
+        check(sys::faiss_IndexFlatIP_new_with(
+            &mut quantizer,
+            dim as sys::idx_t,
+        ))
+        .unwrap();
+        check(sys::faiss_IndexIVFScalarQuantizer_new_with_metric(
+            &mut raw,
+            quantizer,
+            dim,
+            nlist,
+            QT_8BIT,
+            sys::METRIC_INNER_PRODUCT,
+            0,
+        ))
+        .unwrap();
+        sys::faiss_IndexIVFScalarQuantizer_set_own_fields(raw, 1);
+    }
+    raw
+}
+
+/// [`write_test_index_trained_on`], its codes of the vectors themselves: the build tool's
+/// `--no-residual`.
+#[cfg(test)]
+pub(crate) fn write_test_index_non_residual(
+    path: &Path,
+    dim: usize,
+    nlist: usize,
+    train: &[f32],
+    vectors: &[f32],
+) {
+    // SAFETY: the index is handed to `train_add_write`, which frees it.
+    unsafe {
+        train_add_write(
+            new_test_index_non_residual(dim, nlist),
+            dim,
+            train,
+            vectors,
+            path,
+        )
+    }
+}
+
+/// Train `raw` on `train`, add `vectors` (ids = their positions), write it to `path` and
+/// free it.
+///
+/// # Safety
+///
+/// `raw` is an index of width `dim`, owned by the caller and not used after.
+#[cfg(test)]
+unsafe fn train_add_write(
+    raw: *mut sys::FaissIndex,
+    dim: usize,
+    train: &[f32],
+    vectors: &[f32],
+    path: &Path,
+) {
+    let n = vectors.len() / dim;
+    let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
+    let fname = path_cstring(path).unwrap();
+    // SAFETY: every buffer is as long as the call is told.
+    unsafe {
         check(sys::faiss_Index_train(
             raw,
             (train.len() / dim) as sys::idx_t,

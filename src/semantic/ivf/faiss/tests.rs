@@ -32,8 +32,6 @@ impl Built {
     fn new(description: &str, metric: c_int, id_base: i64) -> Self {
         let description = CString::new(description).unwrap();
         let mut raw = ptr::null_mut();
-        let data = vectors(N, 7);
-        let ids: Vec<i64> = (0..N as i64).map(|i| i + id_base).collect();
         unsafe {
             check(sys::faiss_index_factory(
                 &mut raw,
@@ -42,6 +40,20 @@ impl Built {
                 metric,
             ))
             .unwrap();
+            Self::filled(raw, id_base)
+        }
+    }
+
+    /// `IVF{NLIST},SQ8` over [`vectors`], coding the vectors themselves.
+    fn non_residual() -> Self {
+        unsafe { Self::filled(new_test_index_non_residual(DIM, NLIST), 0) }
+    }
+
+    /// `raw` trained on and holding [`vectors`], ids = slots (offset by `id_base`).
+    unsafe fn filled(raw: *mut sys::FaissIndex, id_base: i64) -> Self {
+        let data = vectors(N, 7);
+        let ids: Vec<i64> = (0..N as i64).map(|i| i + id_base).collect();
+        unsafe {
             let built = Self(NonNull::new(raw).unwrap());
             check(sys::faiss_Index_train(raw, N as i64, data.as_ptr())).unwrap();
             check(sys::faiss_Index_add_with_ids(
@@ -149,6 +161,55 @@ fn compact_codes_mapped_answer_as_in_memory_and_as_their_bytes_score() {
             }
             let filtered = ivf.search(query, 20, NLIST, Some(&odd)).unwrap();
             assert_eq!(filtered, built.search(query, 20, NLIST, Some(&odd)));
+            assert!(filtered.iter().all(|&(slot, _)| slot % 2 == 1));
+        }
+    }
+}
+
+/// An index coding the vectors themselves (`by_residual` false) opens over the mapping,
+/// answers as in memory, and its codes score and decode from the file's bytes without the
+/// list's centroid, filtered or not.
+#[test]
+fn a_non_residual_index_answers_as_in_memory_and_as_its_bytes_score() {
+    use crate::semantic::ivf::layout::{CodeKind, IvfLayout};
+    let built = Built::non_residual();
+    let dir = TempDir::new("non_residual");
+    let path = dir.join("segment.ivf");
+    built.write(&path);
+    let ivf = FaissIvf::open(&path).unwrap();
+    let layout = IvfLayout::open(&path).unwrap();
+    assert_eq!(layout.kind(), CodeKind::Sq8);
+    assert!(!layout.by_residual());
+    let data = vectors(N, 7);
+    let mut place = std::collections::HashMap::new();
+    let mut decoded = vec![0f32; DIM];
+    for list in 0..layout.nlist() {
+        for (offset, id) in layout.ids(list).iter().enumerate() {
+            place.insert(id as u32, (list, offset));
+            layout.decode(list, offset, &mut decoded);
+            let original = &data[id as usize * DIM..][..DIM];
+            let off = decoded
+                .iter()
+                .zip(original)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(off < 0.01, "slot {id} decodes {off} away");
+        }
+    }
+    assert_eq!(place.len(), N);
+    let odd = Selector::slots((0..N as u32).filter(|slot| slot % 2 == 1)).unwrap();
+    for query in vectors(10, 43).chunks(DIM) {
+        for nprobe in [1, 4, NLIST] {
+            let mapped = ivf.search(query, 20, nprobe, None).unwrap();
+            assert_eq!(mapped, built.search(query, 20, nprobe, None));
+            let scorer = layout.scorer(query).unwrap();
+            for &(slot, score) in &mapped {
+                let (list, offset) = place[&slot];
+                let ours = scorer.score_one(list, offset);
+                assert!((ours - score).abs() < 1e-4, "{ours} vs {score}");
+            }
+            let filtered = ivf.search(query, 20, nprobe, Some(&odd)).unwrap();
+            assert_eq!(filtered, built.search(query, 20, nprobe, Some(&odd)));
             assert!(filtered.iter().all(|&(slot, _)| slot % 2 == 1));
         }
     }
