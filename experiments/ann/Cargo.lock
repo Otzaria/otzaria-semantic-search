@@ -271,6 +271,7 @@ name = "otzaria-semantic-search"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "libc",
  "log",
  "memmap2",
  "serde",
