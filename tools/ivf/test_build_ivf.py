@@ -354,29 +354,60 @@ def test_the_same_inputs_build_the_same_bytes(tmp_path):
     assert ivf.sha256_file(tmp_path / "a/seg.ivf.faiss") == ivf.sha256_file(tmp_path / "b/seg.ivf.faiss")
 
 
-def test_a_delta_reuses_the_base_quantizer_and_ranges(tmp_path):
+def residuals(index, x):
+    centroids = faiss.downcast_index(index.quantizer).reconstruct_n(0, index.nlist)
+    _, assign = index.quantizer.search(x, 1)
+    return x - centroids[assign[:, 0]]
+
+
+@pytest.mark.parametrize("value_range", [None, "quantiles:0.001"])
+def test_an_sq8_delta_takes_its_base_centroids_and_fits_its_own_ranges(tmp_path, value_range):
     wh, seg, _, shas, vectors = build_from_warehouse(tmp_path, n=3000, records=4000)
-    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--out-dir", tmp_path / "base") == 0
+    extra = ["--range", value_range] if value_range else []
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--out-dir", tmp_path / "base", *extra) == 0
     base_path = tmp_path / "base/seg.ivf.faiss"
-    delta = segment_over(tmp_path, shas, np.arange(3990, 4000), 16, name="delta.oxv", flags=ivf.FLAG_DELTA)
+    delta = segment_over(tmp_path, shas, np.arange(3600, 4000), 16, name="delta.oxv", flags=ivf.FLAG_DELTA)
     assert run("--segment", delta, "--warehouse", wh, "--base-index", base_path,
                "--out-dir", tmp_path / "delta") == 0
     base, small = load(base_path), load(tmp_path / "delta/delta.ivf.faiss")
-    assert small.ntotal == 10 and small.nlist == 16
+    assert small.ntotal == 400 and small.nlist == 16
     np.testing.assert_array_equal(faiss.downcast_index(small.quantizer).reconstruct_n(0, 16),
                                   faiss.downcast_index(base.quantizer).reconstruct_n(0, 16))
-    np.testing.assert_array_equal(faiss.vector_to_array(small.sq.trained), faiss.vector_to_array(base.sq.trained))
-    # Same quantizer and ranges, so the delta's codes are the ones the base would hold.
-    rebuilt = faiss.read_index(str(base_path))
-    rebuilt.reset()
-    rebuilt.add_with_ids(vectors[3990:4000], np.arange(10, dtype=np.int64))
-    codes = lambda index, l: faiss.rev_swig_ptr(index.invlists.get_codes(l),
-                                                index.invlists.list_size(l) * index.code_size).copy()
-    for list_no in range(16):
-        np.testing.assert_array_equal(codes(small, list_no), codes(rebuilt, list_no))
+    assert (small.sq.rangestat, small.sq.rangestat_arg) == (base.sq.rangestat, base.sq.rangestat_arg)
+    # Its ranges are FAISS's for its own residuals, as a base's are for the base's.
+    x = vectors[3600:4000]
+    sq = faiss.ScalarQuantizer(16, faiss.ScalarQuantizer.QT_8bit)
+    sq.rangestat, sq.rangestat_arg = base.sq.rangestat, base.sq.rangestat_arg
+    sq.train(residuals(small, x))
+    np.testing.assert_array_equal(faiss.vector_to_array(small.sq.trained), faiss.vector_to_array(sq.trained))
     meta = json.loads((tmp_path / "delta/delta.ivf.json").read_text())
-    assert meta["training"]["trained"] is False and meta["sha256"]["base_index"] == ivf.sha256_file(base_path)
-    assert meta["segment"]["kind"] == "delta"
+    stat, _, arg = (value_range or "minmax:0").partition(":")
+    assert meta["range"] == {"stat": stat, "arg": float(arg)}
+    assert meta["training"]["trained"] == "ranges" and meta["training"]["train_points"] == 400
+    assert meta["sha256"]["base_index"] == ivf.sha256_file(base_path) and meta["segment"]["kind"] == "delta"
+    if value_range is None:
+        # Min-max over its own residuals clips none of them: every score is within the 8-bit
+        # rounding, where the base's ranges would clip what lies outside its residuals.
+        small.nprobe = 16
+        q = unit(np.random.default_rng(5), 8, 16)
+        scores, ids = small.search(q, 400)
+        exact = np.take_along_axis(q @ x.T, ids, 1)
+        step = faiss.vector_to_array(small.sq.trained)[16:] / 255
+        assert np.all(np.abs(scores - exact) <= (np.abs(q) @ step / 2 + 1e-5)[:, None])
+
+
+def test_a_one_slot_delta_scores_its_vector(tmp_path):
+    wh, seg, _, shas, vectors = build_from_warehouse(tmp_path)
+    assert run("--segment", seg, "--warehouse", wh, "--nlist", 16, "--out-dir", tmp_path / "base") == 0
+    delta = segment_over(tmp_path, shas, np.arange(3999, 4000), 16, name="delta.oxv", flags=ivf.FLAG_DELTA)
+    assert run("--segment", delta, "--warehouse", wh, "--base-index", tmp_path / "base/seg.ivf.faiss",
+               "--out-dir", tmp_path / "delta") == 0
+    small = load(tmp_path / "delta/delta.ivf.faiss")
+    small.nprobe = 16
+    q = unit(np.random.default_rng(6), 4, 16)
+    scores, ids = small.search(q, 1)
+    assert np.all(ids[:, 0] == 0)
+    np.testing.assert_allclose(scores[:, 0], q @ vectors[3999], atol=1e-5)
 
 
 def test_a_delta_refuses_a_base_of_another_nlist_or_width(tmp_path):
@@ -549,7 +580,7 @@ def test_a_delta_takes_its_base_codes_and_their_training(tmp_path, codes):
     with pytest.raises(ivf.BuildError, match="a delta takes its base's"):
         ivf.build(ivf.parse(["--segment", str(delta), "--warehouse", str(wh), "--base-index", str(base_path),
                              "--codes", other, "--out-dir", str(tmp_path / "d")]))
-    with pytest.raises(ivf.BuildError, match="takes its base's ranges"):
+    with pytest.raises(ivf.BuildError, match="takes its base's range statistic"):
         ivf.build(ivf.parse(["--segment", str(delta), "--warehouse", str(wh), "--base-index", str(base_path),
                              "--range", "optim", "--out-dir", str(tmp_path / "d")]))
 

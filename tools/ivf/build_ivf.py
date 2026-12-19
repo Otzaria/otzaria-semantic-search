@@ -43,7 +43,7 @@ import numpy as np
 
 FAISS_VERSION = "1.16.1"
 TOOL = "otzaria-ivf-build"
-TOOL_VERSION = 3
+TOOL_VERSION = 4
 
 # OXV layout, from src/semantic/oxv/format.rs.
 MAGIC = b"OXVSEG\r\n"
@@ -524,8 +524,9 @@ def base_segment(base_path: Path, segment) -> dict | None:
 
 
 def from_base(faiss, base_path: Path, d: int, nlist: int | None, codes: str | None = None):
-    """An empty index with the base's code, trained quantizer and SQ ranges or PQ codebooks,
-    and the code's name."""
+    """An empty index on the base's centroids, rotation and code, and the code's name. SQ8
+    is left to train its ranges on the delta's own vectors, under the base's range statistic;
+    SQ4 and PQ64, which only pick candidates, take the base's ranges or codebooks."""
     base = faiss.read_index(str(base_path), faiss.IO_FLAG_MMAP_IFC)
     base_codes = codes_of(faiss, base)
     if base_codes is None:
@@ -540,11 +541,14 @@ def from_base(faiss, base_path: Path, d: int, nlist: int | None, codes: str | No
         raise BuildError(f"{base_path}: not a trained residual inner-product index")
     index = new_index(faiss, d, base.nlist, codes=base_codes)
     index.quantizer.add(faiss.downcast_index(base.quantizer).reconstruct_n(0, base.nlist))
-    if base_codes == "pq64":
-        faiss.copy_array_to_vector(faiss.vector_to_array(base.pq.centroids), index.pq.centroids)
+    if base_codes == "sq8":
+        index.sq.rangestat, index.sq.rangestat_arg = base.sq.rangestat, base.sq.rangestat_arg
     else:
-        faiss.copy_array_to_vector(faiss.vector_to_array(base.sq.trained), index.sq.trained)
-    index.is_trained = True
+        if base_codes == "pq64":
+            faiss.copy_array_to_vector(faiss.vector_to_array(base.pq.centroids), index.pq.centroids)
+        else:
+            faiss.copy_array_to_vector(faiss.vector_to_array(base.sq.trained), index.sq.trained)
+        index.is_trained = True
     matrix = None
     if rot_path(base_path).exists():
         matrix, rot_nlist, crc = read_rot(rot_path(base_path), d)
@@ -626,30 +630,9 @@ def build(args) -> dict:
     timings["open_s"] = time.time() - t
     log(f"checked {blocks} block CRCs, vector source {source.name} ({timings['open_s']:.1f}s)")
 
-    train_info: dict = {}
-    matrix = None
-    if args.base_index:
-        if args.rotate is not None:
-            raise BuildError("--rotate with --base-index: a delta takes its base's rotation")
-        if args.range is not None:
-            raise BuildError("--range with --base-index: a delta takes its base's ranges")
-        built_for = base_segment(args.base_index, segment)
-        index, matrix, codes = from_base(faiss, args.base_index, d, args.nlist, args.codes)
-        nlist = index.nlist
-        hashes["base_index"] = sha256_file(args.base_index)
-        train_info = {"trained": False, "base_index": str(args.base_index), "base_segment": built_for}
-        timings["train_s"] = 0.0
-    else:
-        nlist = args.nlist or default_nlist(n)
-        if nlist > n:
-            raise BuildError(f"nlist {nlist} exceeds the {n} slots it would be trained on")
-        codes = args.codes or "sq8"
-        if codes == "pq64" and args.range is not None:
-            raise BuildError("--range sets a scalar quantizer's ranges, and pq64 has none")
-        index = new_index(faiss, d, nlist, args.range or ("minmax", 0.0), codes)
-        index.cp.seed = args.seed
-        if args.rotate is not None:
-            matrix = rotation(args.rotate, d)
+    def train(index, nlist) -> dict:
+        """Train `index` on FAISS's default sample: k-means unless its centroids are there,
+        then its encoder."""
         sample_size = min(n, index.cp.max_points_per_centroid * nlist)
         rng = np.random.default_rng(args.seed)
         sample = np.arange(n) if sample_size == n else np.sort(rng.choice(n, sample_size, replace=False))
@@ -661,10 +644,43 @@ def build(args) -> dict:
         t = time.time()
         index.train(xt)
         timings["train_s"] = time.time() - t
-        del xt
-        train_info = {"trained": True, "train_points": int(sample_size), "seed": args.seed,
-                      "max_points_per_centroid": int(index.cp.max_points_per_centroid)}
-        log(f"trained {nlist} lists on {sample_size} points in {timings['train_s']:.1f}s")
+        return {"train_points": int(sample_size), "seed": args.seed,
+                "max_points_per_centroid": int(index.cp.max_points_per_centroid)}
+
+    train_info: dict = {}
+    matrix = None
+    value_range = args.range or ("minmax", 0.0)
+    if args.base_index:
+        if args.rotate is not None:
+            raise BuildError("--rotate with --base-index: a delta takes its base's rotation")
+        if args.range is not None:
+            raise BuildError("--range with --base-index: a delta takes its base's range statistic")
+        built_for = base_segment(args.base_index, segment)
+        index, matrix, codes = from_base(faiss, args.base_index, d, args.nlist, args.codes)
+        nlist = index.nlist
+        hashes["base_index"] = sha256_file(args.base_index)
+        train_info = {"trained": False, "base_index": str(args.base_index), "base_segment": built_for}
+        timings["train_s"] = 0.0
+        if not index.is_trained:
+            # SQ8 scores alone: ranges fitted to the delta's own vectors, as a base's are.
+            train_info.update(trained="ranges", **train(index, nlist))
+            log(f"trained the SQ ranges on {train_info['train_points']} points")
+            stat = next(r for r in RANGES if getattr(faiss.ScalarQuantizer, "RS_" + r) == index.sq.rangestat)
+            # The file stores the argument as f32; its shortest repr is the number given.
+            value_range = (stat, float(np.format_float_positional(np.float32(index.sq.rangestat_arg))))
+    else:
+        nlist = args.nlist or default_nlist(n)
+        if nlist > n:
+            raise BuildError(f"nlist {nlist} exceeds the {n} slots it would be trained on")
+        codes = args.codes or "sq8"
+        if codes == "pq64" and args.range is not None:
+            raise BuildError("--range sets a scalar quantizer's ranges, and pq64 has none")
+        index = new_index(faiss, d, nlist, value_range, codes)
+        index.cp.seed = args.seed
+        if args.rotate is not None:
+            matrix = rotation(args.rotate, d)
+        train_info = {"trained": True, **train(index, nlist)}
+        log(f"trained {nlist} lists on {train_info['train_points']} points in {timings['train_s']:.1f}s")
 
     t = time.time()
     fetch = 0.0
@@ -714,7 +730,6 @@ def build(args) -> dict:
     hasher.join()
 
     mean = sizes.mean()
-    value_range = args.range or ("minmax", 0.0)
     meta = {
         "tool": TOOL,
         "tool_version": TOOL_VERSION,
@@ -728,7 +743,7 @@ def build(args) -> dict:
         "pq": {"M": PQ_M, "nbits": PQ_NBITS} if codes == "pq64" else None,
         "scores_alone": codes == "sq8",
         "by_residual": True,
-        "range": None if codes == "pq64" else "base" if args.base_index
+        "range": None if codes == "pq64" else "base" if args.base_index and codes != "sq8"
         else {"stat": value_range[0], "arg": value_range[1]},
         "rotation": None if matrix is None else {"file": out_rot.name, "seed": args.rotate,
                                                  "centroid_crc32": crc},

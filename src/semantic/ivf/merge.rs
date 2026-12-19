@@ -1,7 +1,8 @@
 //! An index for a segment made of other segments' slots — a compaction's — from their
 //! indexes, without FAISS and without training: when every source index is on one
-//! quantizer (the same code, centroids and scalar ranges or sub-quantizers, as a delta built
-//! with `--base-index` is on its base's — [`IvfLayout::same_quantizer`]), a slot's code is
+//! quantizer (the same code, centroids and scalar ranges or sub-quantizers, as an SQ4 or
+//! PQ64 delta built with `--base-index` is on its base's — [`IvfLayout::same_quantizer`]),
+//! a slot's code is
 //! the same in any of them, so each new slot's code is copied from the list it was in, under
 //! its new id.
 //!

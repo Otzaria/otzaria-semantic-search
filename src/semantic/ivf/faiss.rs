@@ -634,11 +634,24 @@ pub(crate) fn write_test_index_of(
     }
 }
 
-/// Write an index over `vectors`, ids = their positions, to `path`, on the trained quantizer
-/// and SQ ranges of the index at `base`: what the build tool makes of a delta with
-/// `--base-index`, for tests.
+/// Write an index over `vectors`, ids = their positions, to `path`, on the centroids of the
+/// index at `base`: what the build tool makes of a delta with `--base-index` — SQ8 ranges
+/// fitted to `vectors`, an SQ4 or PQ base's ranges or codebooks as they are — for tests.
 #[cfg(test)]
 pub(crate) fn write_test_index_on(path: &Path, base: &Path, vectors: &[f32]) {
+    let sq8 = super::layout::IvfLayout::open(base).unwrap().kind() == super::layout::CodeKind::Sq8;
+    write_test_index_on_with(path, base, vectors, sq8);
+}
+
+/// [`write_test_index_on`] keeping the base's SQ8 ranges too: one quantizer, whose codes a
+/// compaction can carry over.
+#[cfg(test)]
+pub(crate) fn write_test_index_on_quantizer(path: &Path, base: &Path, vectors: &[f32]) {
+    write_test_index_on_with(path, base, vectors, false);
+}
+
+#[cfg(test)]
+fn write_test_index_on_with(path: &Path, base: &Path, vectors: &[f32], fit_ranges: bool) {
     let base = path_cstring(base).unwrap();
     let fname = path_cstring(path).unwrap();
     let mut raw = std::ptr::null_mut();
@@ -648,6 +661,15 @@ pub(crate) fn write_test_index_on(path: &Path, base: &Path, vectors: &[f32]) {
         let n = vectors.len() / sys::faiss_Index_d(raw) as usize;
         let ids: Vec<sys::idx_t> = (0..n as sys::idx_t).collect();
         check(sys::faiss_Index_reset(raw)).unwrap();
+        if fit_ranges {
+            // Its quantizer holds every centroid, so only the encoder trains.
+            check(sys::faiss_Index_train(
+                raw,
+                n as sys::idx_t,
+                vectors.as_ptr(),
+            ))
+            .unwrap();
+        }
         check(sys::faiss_Index_add_with_ids(
             raw,
             n as sys::idx_t,
