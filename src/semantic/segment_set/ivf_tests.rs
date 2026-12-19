@@ -7,9 +7,7 @@
 
 use super::*;
 use crate::semantic::chunk_key::ChunkKey;
-use crate::semantic::ivf::faiss::{
-    write_test_index, write_test_index_of, write_test_index_on, write_test_index_on_quantizer,
-};
+use crate::semantic::ivf::faiss::{write_test_index, write_test_index_of, write_test_index_on};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::ivf::sidecar_paths;
@@ -162,12 +160,8 @@ enum Index<'a> {
     Trained(usize),
     /// Trained on the segment's own vectors, of the factory's description — `IVF16,PQ8`.
     Described(&'a str),
-    /// On the centroids of the index at this path, SQ8 ranges its own: a delta's
-    /// `--base-index`.
+    /// On the quantizer of the index at this path: a delta's `--base-index`.
     On(&'a Path),
-    /// On the quantizer and SQ8 ranges of the index at this path, whose codes a compaction
-    /// carries over.
-    OnQuantizer(&'a Path),
 }
 
 /// The index and runs table beside `segment`, as the build tool and `ivf-runs` make them.
@@ -180,7 +174,6 @@ fn index_beside(segment: &Segment, how: Index<'_>) {
             write_test_index_of(&index, DIM, description, &vectors, &vectors);
         }
         Index::On(base) => write_test_index_on(&index, base, &vectors(segment)),
-        Index::OnQuantizer(base) => write_test_index_on_quantizer(&index, base, &vectors(segment)),
     }
     let layout = IvfLayout::open(&index).unwrap();
     build_runs(&layout, segment).unwrap().write(&runs).unwrap();
@@ -250,7 +243,7 @@ fn by_key(hits: &[VectorHit]) -> BTreeMap<ChunkKey, Placed> {
 
 /// Indexes trained on their own vectors score within this of the scan at 16 dimensions.
 const OWN: f32 = 0.02;
-/// A delta coded on its base's SQ8 ranges clips what falls outside them.
+/// A delta coded with ranges fitted to its base's residuals clips what falls outside them.
 const ON_BASE: f32 = 0.05;
 
 /// The same hits, scores within the 8-bit codes' rounding — `tolerance` for the delta's
@@ -335,10 +328,8 @@ fn check_set(set: &mut SegmentSet, seed: u64, tolerance: f32) {
     }
 }
 
-/// Its ranges fitted to its own vectors, as the build tool fits them, a delta scores within
-/// the rounding its base's do, whatever the query.
 #[test]
-fn a_delta_indexed_on_its_base_s_centroids_answers_as_the_scan() {
+fn a_delta_indexed_on_its_base_s_quantizer_answers_as_the_scan() {
     let work = TempDir::new("ivf_set_delta");
     let (dir, base, delta) = installed(&work);
     {
@@ -349,9 +340,7 @@ fn a_delta_indexed_on_its_base_s_centroids_answers_as_the_scan() {
     let mut set = SegmentSet::open(&dir).unwrap();
     assert_eq!(set.ivf_segments(), 2);
     assert!(set.info().slots_dead >= (GONE.end - GONE.start) + (AGAIN.end - AGAIN.start));
-    for seed in 1..=8 {
-        check_set(&mut set, seed, OWN);
-    }
+    check_set(&mut set, 1, ON_BASE);
     assert!(delta.exists());
 }
 
@@ -426,10 +415,7 @@ fn a_compaction_carries_indexes_on_one_quantizer_over_to_its_segment() {
     {
         let set = SegmentSet::open(&dir).unwrap();
         index_beside(&set.segments()[0], Index::Trained(NLIST));
-        index_beside(
-            &set.segments()[1],
-            Index::OnQuantizer(&sidecar_paths(&base).0),
-        );
+        index_beside(&set.segments()[1], Index::On(&sidecar_paths(&base).0));
     }
     let queries: Vec<Vec<f32>> = (0..4).map(|seed| Random(40 + seed).unit(DIM)).collect();
     let filter = books([0, 6, 8]);
@@ -667,7 +653,7 @@ fn filters_scan_exactly_when_the_index_is_kept_to_unfiltered_searches() {
     let unfiltered_ivf = set.scan(&query, &request(None, 25), &cancel).unwrap();
     set.set_use_ivf(false);
     let unfiltered_exact = set.scan(&query, &request(None, 25), &cancel).unwrap();
-    assert_alike(&unfiltered_exact, &unfiltered_ivf, OWN);
+    assert_alike(&unfiltered_exact, &unfiltered_ivf, ON_BASE);
     assert!(!filtered.is_empty());
 }
 

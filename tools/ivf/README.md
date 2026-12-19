@@ -27,25 +27,16 @@ shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
   4096 lists — drawn with a fixed seed (`--seed`, default 1234, also `index.cp.seed`). The
   scalar quantizer's ranges come from FAISS's own 100k subsample of the residuals. The same
   inputs build the same bytes.
-- **A delta** (`--base-index`) is not clustered: it takes the base's centroids (and
-  rotation), so a small delta is not clustered on its own handful of vectors. Its SQ8
-  ranges are trained on its own vectors' residuals, as the base's are, under the base's
-  range statistic: every segment is quantized from its own full-precision vectors, and
-  codes are never re-encoded. On the real library (11.5M slots; as the delta, random books
-  holding 3.5% of the slots, or the newest 5%) its own ranges and the base's score it
-  alike (recall@80 of its hits 0.995 / 0.992 either way; 2.5e-5 of components clipped on
-  the base's, as many as of the base's own vectors), and ranges wide enough never to clip
-  (min-max over every base residual) would cost the base 0.007 of recall@10 and 0.001 of
-  @80; but a 16-dimensional test base, which its ranges cover entirely, clips a delta on
-  them by up to 0.10. A base of another dimension or nlist is refused, and so is one
+- **A delta** (`--base-index`) is not trained: it takes the base's centroids and SQ ranges,
+  so a small delta is not clustered on its own handful of vectors, and its codes are the
+  ones the base would hold. A base of another dimension or nlist is refused, and so is one
   whose `.ivf.json` names a segment of another identity (model); without that file it is
   built with a warning. The base's segment is recorded as `training.base_segment`. Any base
   of the set's identity serves — the one installed, or a compaction's — since a quantizer
   is a clustering of the model's space, not of a library version. A delta built without
-  `--base-index` trains on its own vectors, with a warning; clients search it alike. A
-  device's compaction carries indexes over to its new segment only when all of them are on
-  one quantizer — a base and its SQ4 or PQ64 deltas — so an SQ8 delta leaves a full set's
-  compacted segment unindexed, and a vectorless set is not compacted until the next base.
+  `--base-index` trains on its own vectors, with a warning; clients search it alike, but a
+  device's compaction can carry indexes over to its new segment only when all of them are
+  on one quantizer, so a delta trained alone leaves the compacted segment unindexed.
 - **Rotation** (`--rotate SEED`, off by default): the index holds `R·x` for a random
   orthogonal `R` (QR of a seeded Gaussian matrix), so no single dimension carries an outsized
   share of a vector and SQ8's per-dimension ranges fit better. Inner products are unchanged.
@@ -59,7 +50,7 @@ shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
   not orthogonal. Rotated or not, scores are the same inner products.
 - **SQ ranges** (`--range`, default `minmax`): FAISS's `rangestat`, e.g. `quantiles:0.001`
   clips the 0.1% tails of every dimension. Not for `pq64`, nor with `--base-index`, which
-  takes the base's statistic (and, for SQ4, its ranges).
+  takes the base's.
 
 ## Smaller codes (`--codes`)
 
@@ -80,7 +71,7 @@ the code (`CodeKind::candidates`: SQ8 `max(4k, k + 64)`, SQ4 `max(4k, 320)`, PQ6
 `set_ivf_for_filters` say. Rescored so, all three reach recall@10 0.9950 and @80 0.992 against
 the f32 truth (the int8 exact scan: 0.9966 / 0.9949). `strip-vectors` refuses such an index,
 and a vectorless segment beside one does not open. A delta (`--base-index`) takes its
-base's codes, quantizer and SQ4 ranges or PQ codebooks; `--codes` naming other codes is
+base's codes, quantizer and SQ ranges or PQ codebooks; `--codes` naming other codes is
 refused. The metadata records `codes`, `index_type`, `qtype` or `pq`, and `scores_alone`.
 Measured through the client on the real library — recall against its exact scan, warm
 latency on an Apple M4 — in `docs/ARTIFACT_CONTRACT.md` §3.8: SQ4 0.9983 / 0.9972 at

@@ -4,9 +4,7 @@
 use super::files::{sha256_hex, write_pointer};
 use super::*;
 use crate::semantic::chunk_key::ChunkKey;
-use crate::semantic::ivf::faiss::{
-    write_test_index, write_test_index_on, write_test_index_trained_on,
-};
+use crate::semantic::ivf::faiss::{write_test_index, write_test_index_trained_on};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::runs::build_runs;
 use crate::semantic::ivf::sidecar_paths;
@@ -354,9 +352,8 @@ fn a_vectorless_base_without_its_index_does_not_open() {
     refusal("no index");
 }
 
-/// With a delta that has no index — or none on its base's quantizer, as one whose SQ8 ranges
-/// are fitted to its own vectors is not — the codes cannot be carried over, and a set
-/// holding a vectorless segment is not compacted: re-encoding codes would lose precision.
+/// With a delta that has no index — or none on its base's quantizer — the codes cannot be
+/// carried over, and a set holding a vectorless segment is not compacted.
 #[test]
 fn a_vectorless_set_whose_indexes_cannot_be_carried_over_is_not_compacted() {
     let pair = pair("vectorless_compact_refused");
@@ -374,25 +371,6 @@ fn a_vectorless_set_whose_indexes_cannot_be_carried_over_is_not_compacted() {
         other => panic!("{other:?}"),
     }
     assert!(SegmentSet::open(&dir).is_ok(), "the set is left as it was");
-
-    {
-        let set = SegmentSet::open(&dir).unwrap();
-        let delta = &set.segments()[1];
-        let (index, runs) = sidecar_paths(delta.path());
-        let base_index = sidecar_paths(set.segments()[0].path()).0;
-        write_test_index_on(&index, &base_index, &decoded(delta));
-        let layout = IvfLayout::open(&index).unwrap();
-        assert!(!layout.same_quantizer(&IvfLayout::open(&base_index).unwrap()));
-        build_runs(&layout, delta).unwrap().write(&runs).unwrap();
-    }
-    match compact(&dir, &policy, None, &CancellationToken::new()) {
-        Err(SemanticSearchError::VectorStore(VectorStoreError::CommitFailed { reason })) => {
-            assert!(reason.contains("not on one quantizer"), "{reason}");
-        }
-        other => panic!("{other:?}"),
-    }
-    let set = SegmentSet::open(&dir).unwrap();
-    assert_eq!((set.segments().len(), set.ivf_segments()), (2, 2));
 }
 
 /// A vectorless base and a delta indexed on its quantizer compact into one vectorless

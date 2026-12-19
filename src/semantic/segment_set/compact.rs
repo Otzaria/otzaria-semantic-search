@@ -161,10 +161,9 @@ pub fn compact(
 
     // A set holding a vectorless segment compacts into a vectorless segment, its index
     // carried over: each slot's 8-bit code copied as it is. Where the sources' indexes are
-    // not on one quantizer and rotation — an SQ8 delta's ranges are its own — that cannot
-    // be done: re-encoding codes into other ranges loses precision, and decoding them into
-    // a full segment would be as large as the full one, with no index to search it by. So
-    // the compaction is refused, and the set waits for the publisher's next base.
+    // not on one quantizer and rotation that cannot be done, and re-encoding those codes
+    // into a full segment would be worse than either, as large as the full one, with no
+    // index to search it by — so the compaction is refused.
     let carried = match set.segments().iter().find(|segment| !segment.has_vectors()) {
         None => None,
         Some(vectorless) => Some(
@@ -576,8 +575,7 @@ pub fn compact(
 }
 
 /// The sources' indexes, checked to be carried over: each beside its segment and bound to
-/// it, all on one quantizer — a base's and SQ4 or PQ64 deltas built on it — and one
-/// rotation.
+/// it, all on one quantizer — a base's and the deltas built on it — and one rotation.
 struct Carried {
     layouts: Vec<crate::semantic::ivf::layout::IvfLayout>,
     rotation: Option<Vec<u8>>,
@@ -715,11 +713,11 @@ impl Carried {
 }
 
 /// The compacted segment's IVF index, carried over from its sources' when each has one,
-/// bound to it, all on one quantizer — a base's and SQ4 or PQ64 deltas built on it: a
-/// slot's code is the same in any of them, so the new index takes each slot's code from its
-/// source, with no training and no vectors. Beside the new segment before its generation is
-/// committed, and with the segment's garbage should the commit not happen. Best effort:
-/// without it the segment is scanned, as one a compaction left unindexed always was.
+/// bound to it, all on one quantizer — a base's and the deltas built on it: a slot's code is
+/// the same in any of them, so the new index takes each slot's code from its source, with no
+/// training and no vectors. Beside the new segment before its generation is committed, and
+/// with the segment's garbage should the commit not happen. Best effort: without it the
+/// segment is scanned, as one a compaction left unindexed always was.
 fn carry_ivf(
     dir: &Path,
     sources: &[Segment],
