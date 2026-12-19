@@ -492,28 +492,67 @@ fn reranked_a_full_base_scores_as_the_exact_scan_and_a_vectorless_one_as_before(
     }
 }
 
-/// A base release, its index beside it, installed at `dir` with its index — the full base
-/// itself, or, `vectorless`, its stripped form — through `release_with_ivf` and
-/// `install_ivf`. Returns the installed segment's id.
-fn install_release(work: &TempDir, base: &Path, dir: &Path, vectorless: bool) -> String {
-    use crate::distribution::assemble::{release_with_ivf, RELEASE_FILE, SEGMENT_FILE};
-    use crate::semantic::segment_set::{install_ivf, IvfSource};
-    let full = Segment::open(base).unwrap();
-    let (index, _) = sidecar_paths(base);
-    if !index.exists() {
-        write_test_index(&index, DIM, NLIST, &decoded(&full));
+/// A release as published, and the index its manifest names.
+struct Published {
+    segment: PathBuf,
+    json: String,
+    index: PathBuf,
+    id: String,
+}
+
+impl Published {
+    fn source(&self) -> InstallSource<'_> {
+        InstallSource {
+            segment: &self.segment,
+            manifest_json: &self.json,
+        }
     }
-    let name = if vectorless { "vectorless" } else { "full" };
-    let release_dir = work.join(&format!("release-{name}"));
+
+    fn files(&self) -> IvfFiles<'_> {
+        IvfFiles {
+            index: &self.index,
+            rotation: None,
+        }
+    }
+}
+
+fn expectation() -> InstallExpectation {
+    InstallExpectation {
+        identity: identity(),
+        published_manifest_sha256: None,
+    }
+}
+
+/// The release of the segment at `path` — the full segment, or, `vectorless`, its stripped
+/// form — with an index beside it, written on first use: trained on its own vectors, or on
+/// `train`, as a delta's on its base's quantizer — named through `release_with_ivf`.
+fn publish(work: &TempDir, path: &Path, vectorless: bool, train: Option<&[f32]>) -> Published {
+    use crate::distribution::assemble::{release_with_ivf, RELEASE_FILE, SEGMENT_FILE};
+    let full = Segment::open(path).unwrap();
+    let (index, _) = sidecar_paths(path);
+    if !index.exists() {
+        let vectors = decoded(&full);
+        write_test_index_trained_on(&index, DIM, NLIST, train.unwrap_or(&vectors), &vectors);
+    }
+    let name = format!(
+        "release-{}-{}",
+        full.kind(),
+        if vectorless { "vectorless" } else { "full" }
+    );
+    let release_dir = work.join(&name);
     fs::create_dir_all(&release_dir).unwrap();
     let (written, index) = if vectorless {
         let stripped = strip_beside(&full, &release_dir).unwrap();
         (stripped.segment, stripped.index)
     } else {
-        let mut spec = spec(PackageKind::Base, 0, 1);
+        let mut spec = spec(
+            full.kind(),
+            full.from_library_version(),
+            full.to_library_version(),
+        );
         spec.identity_digest = identity().identity_digest();
         let path = release_dir.join("full.oxv");
-        fs::copy(base, &path).unwrap();
+        fs::copy(full.path(), &path).unwrap();
         let segment = Segment::open(&path).unwrap();
         let written = crate::semantic::oxv::writer::WrittenSegment {
             path: path.clone(),
@@ -526,8 +565,8 @@ fn install_release(work: &TempDir, base: &Path, dir: &Path, vectorless: bool) ->
         };
         (written, index)
     };
-    let segment_path = release_dir.join(SEGMENT_FILE);
-    fs::copy(&written.path, &segment_path).unwrap();
+    let segment = release_dir.join(SEGMENT_FILE);
+    fs::copy(&written.path, &segment).unwrap();
     let manifest = ReleaseManifest::for_segment(
         &written,
         &identity(),
@@ -538,41 +577,57 @@ fn install_release(work: &TempDir, base: &Path, dir: &Path, vectorless: bool) ->
     let release = release_dir.join(RELEASE_FILE);
     fs::write(&release, manifest.to_json()).unwrap();
     let (manifest, _) = release_with_ivf(&release, &index, None, &release).unwrap();
-    install_package(
-        dir,
-        &InstallSource {
-            segment: &segment_path,
-            manifest_json: &fs::read_to_string(&release).unwrap(),
-        },
-        &InstallExpectation {
-            identity: identity(),
-            published_manifest_sha256: None,
-        },
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    if vectorless {
-        match SegmentSet::open(dir) {
-            Err(SemanticSearchError::VectorStore(VectorStoreError::OpenFailed { reason })) => {
-                assert!(
-                    reason.contains("keeps its vectors in its IVF index"),
-                    "{reason}"
-                )
-            }
-            other => panic!("a vectorless base opened without its index: {other:?}"),
-        }
+    Published {
+        segment,
+        json: fs::read_to_string(&release).unwrap(),
+        index,
+        id: manifest.segment_id,
     }
+}
+
+/// A base release, its index beside it, installed at `dir` with its index: the full base
+/// itself, through `install_package` and then `install_ivf`, or, `vectorless`, its stripped
+/// form, refused without its index and installed with it in one install. Returns the
+/// installed segment's id.
+fn install_release(work: &TempDir, base: &Path, dir: &Path, vectorless: bool) -> String {
+    use crate::semantic::segment_set::{install_ivf, IvfSource};
+    let release = publish(work, base, vectorless, None);
+    let cancel = CancellationToken::new();
+    if vectorless {
+        let refused = install_package(dir, &release.source(), &expectation(), &cancel);
+        assert!(
+            matches!(
+                refused,
+                Err(SemanticSearchError::Artifact(
+                    ArtifactError::PayloadMissing { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert!(!dir.join(CURRENT).exists(), "nothing published");
+        let report = install_package_with_ivf(
+            dir,
+            &release.source(),
+            &release.files(),
+            &expectation(),
+            &cancel,
+        )
+        .unwrap();
+        assert!(report.ivf.unwrap().runs > 0);
+        return release.id;
+    }
+    install_package(dir, &release.source(), &expectation(), &cancel).unwrap();
     install_ivf(
         dir,
         &IvfSource {
-            segment_id: &manifest.segment_id,
-            index: &index,
+            segment_id: &release.id,
+            index: &release.index,
             rotation: None,
         },
-        &CancellationToken::new(),
+        &cancel,
     )
     .unwrap();
-    manifest.segment_id
+    release.id
 }
 
 fn decoded(segment: &Segment) -> Vec<f32> {
@@ -663,7 +718,7 @@ fn a_scrub_sets_a_vectorless_segments_damaged_runs_table_aside_until_its_index_i
     }
 
     let index = work
-        .join("release-vectorless")
+        .join("release-base-vectorless")
         .join(format!("{id}.ivf.faiss"));
     install_ivf(
         &dir,
@@ -679,12 +734,12 @@ fn a_scrub_sets_a_vectorless_segments_damaged_runs_table_aside_until_its_index_i
     scrub(&dir, &cancel).unwrap();
 }
 
-/// Neither `release-ivf` nor `install_ivf` takes for a vectorless segment an index other
+/// Neither `release-ivf` nor the install takes for a vectorless segment an index other
 /// than the one it names.
 #[test]
 fn a_vectorless_segment_takes_no_other_index() {
     use crate::distribution::assemble::{release_with_ivf, RELEASE_FILE, SEGMENT_FILE};
-    use crate::semantic::segment_set::{install_ivf, IvfSource, ReleaseIvf, ReleaseSegment};
+    use crate::semantic::segment_set::{ReleaseIvf, ReleaseSegment};
     let work = TempDir::new("vectorless_other_index");
     let [(base, _), _] = releases(&work);
     let full = Segment::open(&base).unwrap();
@@ -724,33 +779,378 @@ fn a_vectorless_segment_takes_no_other_index() {
         base_segment_id: None,
     });
     let dir = work.join("vectors");
-    install_package(
+    let json = manifest.to_json();
+    let error = install_package_with_ivf(
         &dir,
         &InstallSource {
             segment: &segment_path,
-            manifest_json: &manifest.to_json(),
+            manifest_json: &json,
         },
-        &InstallExpectation {
-            identity: identity(),
-            published_manifest_sha256: None,
-        },
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let error = install_ivf(
-        &dir,
-        &IvfSource {
-            segment_id: &manifest.segment_id,
+        &IvfFiles {
             index: &other,
             rotation: None,
         },
+        &expectation(),
         &CancellationToken::new(),
     )
     .unwrap_err()
     .to_string();
     assert!(error.contains("vectorless"), "{error}");
+    assert!(!dir.join(CURRENT).exists(), "nothing published");
     assert!(
         SegmentSet::open(&dir).is_err(),
         "still nothing to search it by"
     );
+}
+
+/// Every point an install with an index can be cut off at.
+const STEPS: [install::Step; 6] = [
+    install::Step::Staged,
+    install::Step::IvfPlaced,
+    install::Step::Moved,
+    install::Step::GenerationWritten,
+    install::Step::PreviousWritten,
+    install::Step::CurrentFlipped,
+];
+
+/// `release` installed with its index at `dir`, cut off at `step` as a crash would cut it.
+fn install_cut_off(step: install::Step, dir: &Path, release: &Published) {
+    install::CRASH_AT.with(|crash| crash.set(Some(step)));
+    let cut = install_package_with_ivf(
+        dir,
+        &release.source(),
+        &release.files(),
+        &expectation(),
+        &CancellationToken::new(),
+    );
+    install::CRASH_AT.with(|crash| crash.set(None));
+    assert!(
+        matches!(
+            cut,
+            Err(SemanticSearchError::Artifact(
+                ArtifactError::InterruptedInstall { .. }
+            ))
+        ),
+        "{step:?}: {cut:?}"
+    );
+}
+
+/// The files of segment `id` in the set at `dir`.
+fn files_of(dir: &Path, id: &str) -> Vec<String> {
+    fs::read_dir(dir.join(SEGMENTS_DIR))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(id))
+        .collect()
+}
+
+/// Over a live generation, a vectorless release is refused without its index, with one
+/// damaged, cut short or not the one it names, with a rotation it was not built with, or by
+/// a release that names no index — and the set stays as it was: the same generation opens,
+/// and nothing of the release is left in it. Then the release, whole, installs.
+#[test]
+fn a_vectorless_release_without_its_own_whole_index_is_refused_and_nothing_is_published() {
+    use crate::semantic::segment_set::{ReleaseIvf, ReleaseSegment};
+    let work = TempDir::new("vectorless_install_refusals");
+    let dir = work.join("vectors");
+    let [(base, _), _] = releases(&work);
+    install_release(&work, &base, &dir, false);
+    let release = publish(&work, &base, true, None);
+    let cancel = CancellationToken::new();
+    let unchanged = |what: &str| {
+        let set = SegmentSet::open(&dir).unwrap();
+        assert_eq!(set.generation(), 1, "{what}");
+        assert!(set.segments()[0].has_vectors(), "{what}");
+        assert_eq!(set.ivf_segments(), 1, "{what}");
+        drop(set);
+        assert_eq!(files_of(&dir, &release.id), Vec::<String>::new(), "{what}");
+        assert!(!dir.join(STAGING_DIR).exists(), "{what}");
+    };
+    let with = |json: &str, index: &Path, rotation: Option<&Path>| {
+        install_package_with_ivf(
+            &dir,
+            &InstallSource {
+                segment: &release.segment,
+                manifest_json: json,
+            },
+            &IvfFiles { index, rotation },
+            &expectation(),
+            &cancel,
+        )
+        .map(|_| ())
+    };
+    let artifact_error = |result: Result<(), SemanticSearchError>| match result {
+        Err(SemanticSearchError::Artifact(error)) => error,
+        other => panic!("{other:?}"),
+    };
+
+    let error = artifact_error(
+        install_package(&dir, &release.source(), &expectation(), &cancel).map(|_| ()),
+    );
+    assert!(
+        matches!(&error, ArtifactError::PayloadMissing { payload } if payload.contains(&release.id)),
+        "{error}"
+    );
+    unchanged("no index");
+
+    let mut bytes = fs::read(&release.index).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    let damaged = work.join("damaged.ivf.faiss");
+    fs::write(&damaged, &bytes).unwrap();
+    let error = artifact_error(with(&release.json, &damaged, None));
+    assert!(
+        matches!(error, ArtifactError::PayloadChecksumFailed { .. }),
+        "{error}"
+    );
+    unchanged("a damaged index");
+
+    let short = work.join("short.ivf.faiss");
+    fs::write(&short, &bytes[..last]).unwrap();
+    let error = artifact_error(with(&release.json, &short, None));
+    assert!(
+        matches!(error, ArtifactError::ManifestDisagreesWithPayload { .. }),
+        "{error}"
+    );
+    unchanged("an index cut short");
+
+    // A manifest that names another index, as one written by hand could.
+    let full = Segment::open(&base).unwrap();
+    let other = work.join("other.ivf.faiss");
+    write_test_index(&other, DIM, NLIST / 2, &decoded(&full));
+    let mut foreign: ReleaseManifest = serde_json::from_str(&release.json).unwrap();
+    let other_bytes = fs::read(&other).unwrap();
+    foreign.ivf = Some(ReleaseIvf {
+        index: ReleaseSegment {
+            sha256: sha256_hex(&other_bytes),
+            size: other_bytes.len() as u64,
+        },
+        nlist: (NLIST / 2) as u32,
+        rotation: None,
+        base_segment_id: None,
+    });
+    let error = artifact_error(with(&foreign.to_json(), &other, None));
+    assert!(error.to_string().contains("vectorless"), "{error}");
+    unchanged("another index");
+
+    let error = artifact_error(with(&release.json, &release.index, Some(&release.index)));
+    assert!(error.to_string().contains("without a rotation"), "{error}");
+    unchanged("a rotation it has none of");
+
+    let mut unnamed: ReleaseManifest = serde_json::from_str(&release.json).unwrap();
+    unnamed.ivf = None;
+    let error = artifact_error(with(&unnamed.to_json(), &release.index, None));
+    assert!(
+        matches!(error, ArtifactError::MetadataUnusable { .. }),
+        "{error}"
+    );
+    unchanged("a release that names no index");
+
+    with(&release.json, &release.index, None).unwrap();
+    let set = SegmentSet::open(&dir).unwrap();
+    assert_eq!(set.generation(), 2);
+    assert!(!set.segments()[0].has_vectors());
+    assert_eq!(set.ivf_segments(), 1);
+    assert!(fs::read(&release.index).is_ok(), "a copy was taken");
+}
+
+/// A vectorless base installed with its index over a full one, cut off at any step, leaves
+/// the full generation or the vectorless one — each opening with its index — and nothing of
+/// the release when it is the full one; the install, repeated, lands.
+#[test]
+fn a_vectorless_base_cut_off_at_any_step_leaves_the_old_generation_or_the_new() {
+    for step in STEPS {
+        let work = TempDir::new("vectorless_install_crash");
+        let dir = work.join("vectors");
+        let [(base, _), _] = releases(&work);
+        install_release(&work, &base, &dir, false);
+        let release = publish(&work, &base, true, None);
+        install_cut_off(step, &dir, &release);
+
+        let flipped = step == install::Step::CurrentFlipped;
+        let set = SegmentSet::open(&dir).unwrap();
+        assert_eq!(set.generation(), if flipped { 2 } else { 1 }, "{step:?}");
+        assert_eq!(set.segments()[0].has_vectors(), !flipped, "{step:?}");
+        assert_eq!(set.ivf_segments(), 1, "{step:?}");
+        assert!(!set.info().recovered_from_previous, "{step:?}");
+        drop(set);
+        if !flipped {
+            assert_eq!(
+                files_of(&dir, &release.id),
+                Vec::<String>::new(),
+                "{step:?}"
+            );
+        }
+
+        install_package_with_ivf(
+            &dir,
+            &release.source(),
+            &release.files(),
+            &expectation(),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let set = SegmentSet::open(&dir).unwrap();
+        assert!(!set.segments()[0].has_vectors(), "{step:?}");
+        assert_eq!(set.ivf_segments(), 1, "{step:?}");
+    }
+}
+
+/// A vectorless delta on a vectorless base: refused without its index, and installed with
+/// it in one install — cut off at any step, the base's generation still opens, with its
+/// index, or the delta's does, with both.
+#[test]
+fn a_vectorless_delta_on_a_vectorless_base_installs_with_its_index_or_not_at_all() {
+    for step in STEPS {
+        let work = TempDir::new("vectorless_delta_install");
+        let dir = work.join("vectors");
+        let [(base, _), (delta, _)] = releases(&work);
+        install_release(&work, &base, &dir, true);
+        let train = decoded(&Segment::open(&base).unwrap());
+        let release = publish(&work, &delta, true, Some(&train));
+        let cancel = CancellationToken::new();
+        let stands = |what: String, generation: u64, segments: usize| {
+            let set = SegmentSet::open(&dir).unwrap();
+            assert_eq!(
+                (
+                    set.generation(),
+                    set.segments().len(),
+                    set.ivf_segments(),
+                    set.info().library_version
+                ),
+                (generation, segments, segments, segments as u32),
+                "{what}"
+            );
+            assert!(set.segments().iter().all(|segment| !segment.has_vectors()));
+            assert!(!set.info().recovered_from_previous, "{what}");
+        };
+
+        let refused = install_package(&dir, &release.source(), &expectation(), &cancel);
+        assert!(
+            matches!(
+                refused,
+                Err(SemanticSearchError::Artifact(
+                    ArtifactError::PayloadMissing { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        stands(format!("{step:?}: without its index"), 1, 1);
+
+        install_cut_off(step, &dir, &release);
+        let flipped = step == install::Step::CurrentFlipped;
+        if flipped {
+            stands(format!("{step:?}"), 2, 2);
+        } else {
+            stands(format!("{step:?}"), 1, 1);
+            assert_eq!(
+                files_of(&dir, &release.id),
+                Vec::<String>::new(),
+                "{step:?}"
+            );
+        }
+
+        let report = install_package_with_ivf(
+            &dir,
+            &release.source(),
+            &release.files(),
+            &expectation(),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(report.already_applied, flipped, "{step:?}");
+        assert_eq!(report.ivf.is_some(), !flipped, "{step:?}");
+        stands(format!("{step:?}: repeated"), 2, 2);
+    }
+}
+
+/// A vectorless base and delta, each installed with its index, answer as the full base and
+/// delta installed with the same indexes in one install each.
+#[test]
+fn a_vectorless_base_and_delta_answer_as_the_full_ones_installed_with_the_same_indexes() {
+    let work = TempDir::new("vectorless_delta_answers");
+    let [(base, _), (delta, _)] = releases(&work);
+    let train = decoded(&Segment::open(&base).unwrap());
+    let cancel = CancellationToken::new();
+    let mut sets = Vec::new();
+    for vectorless in [false, true] {
+        let dir = work.join(if vectorless { "vectorless" } else { "full" });
+        for release in [
+            publish(&work, &base, vectorless, None),
+            publish(&work, &delta, vectorless, Some(&train)),
+        ] {
+            let report = install_package_with_ivf(
+                &dir,
+                &release.source(),
+                &release.files(),
+                &expectation(),
+                &cancel,
+            )
+            .unwrap();
+            assert!(report.ivf.unwrap().runs > 0);
+        }
+        let set = SegmentSet::open(&dir).unwrap();
+        assert_eq!(set.ivf_segments(), 2);
+        assert!(set
+            .segments()
+            .iter()
+            .all(|segment| segment.has_vectors() != vectorless));
+        sets.push(set);
+    }
+    let filter: BookSet = [book(0), book(4)].into_iter().collect();
+    let mut random = Random(21);
+    for books in [None, Some(&filter)] {
+        let query = random.unit(DIM);
+        assert_eq!(
+            scans(&sets[0], &query, &request(40, books), &[]),
+            scans(&sets[1], &query, &request(40, books), &[])
+        );
+    }
+}
+
+/// A segment and an index the host left in `incoming/` are verified where they lie and
+/// taken as they are placed; an install that fails after that gives both back.
+#[test]
+fn downloads_in_incoming_are_taken_with_the_segment_and_given_back_when_the_install_fails() {
+    let work = TempDir::new("vectorless_incoming");
+    let dir = work.join("vectors");
+    let [(base, _), _] = releases(&work);
+    install_release(&work, &base, &dir, false);
+    let release = publish(&work, &base, true, None);
+    let incoming = incoming_dir(&dir);
+    fs::create_dir_all(&incoming).unwrap();
+    let (segment, index) = (incoming.join("base.oxv"), incoming.join("base.ivf.faiss"));
+    fs::copy(&release.segment, &segment).unwrap();
+    fs::copy(&release.index, &index).unwrap();
+    let source = InstallSource {
+        segment: &segment,
+        manifest_json: &release.json,
+    };
+    let files = IvfFiles {
+        index: &index,
+        rotation: None,
+    };
+    let cancel = CancellationToken::new();
+
+    for step in [install::Step::IvfPlaced, install::Step::GenerationWritten] {
+        install::CRASH_AT.with(|crash| crash.set(Some(step)));
+        let failed = install_package_with_ivf(&dir, &source, &files, &expectation(), &cancel);
+        install::CRASH_AT.with(|crash| crash.set(None));
+        assert!(failed.is_err(), "{step:?}");
+        assert!(segment.exists() && index.exists(), "{step:?}: given back");
+        assert_eq!(SegmentSet::open(&dir).unwrap().generation(), 1, "{step:?}");
+        assert_eq!(
+            files_of(&dir, &release.id),
+            Vec::<String>::new(),
+            "{step:?}"
+        );
+    }
+
+    let report = install_package_with_ivf(&dir, &source, &files, &expectation(), &cancel).unwrap();
+    assert!(report.ivf.is_some());
+    assert!(!segment.exists() && !index.exists(), "taken");
+    let set = SegmentSet::open(&dir).unwrap();
+    assert!(!set.segments()[0].has_vectors());
+    assert_eq!(set.ivf_segments(), 1);
 }

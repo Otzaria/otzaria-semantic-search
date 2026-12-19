@@ -69,7 +69,7 @@ JSON ב־camelCase, `format: "otzaria-vectors-release"`, `formatVersion: 1`
 | `provenance` | מי הטמיע: §4.4 |
 | `files` | הקבצים להורדה (דחוסים/מחולקים), בצורת `PatchFileEntry` של ה־updater; עניינו של הלקוח |
 | `requires`, `builtBy` | ללקוח ולאנשים; ה־crate אינו קורא אותם |
-| `ivf` | אופציונלי: אינדקס ה־IVF שפורסם ליד ה־segment — `index` (`sha256`, `size` של `<id>.ivf.faiss`), `nlist`, `rotation` (של `<id>.ivf.rot`, כשנבנה עם סיבוב), `baseSegmentId` (ה־base שה־quantizer שלו שימש delta). נגזר מה־segment, ולכן מחוץ לחבילה ול־digest שלה; `release-ivf` כותב אותו, ו־`install_ivf` מתקין לפיו — §5.1 |
+| `ivf` | אופציונלי: אינדקס ה־IVF שפורסם ליד ה־segment — `index` (`sha256`, `size` של `<id>.ivf.faiss`), `nlist`, `rotation` (של `<id>.ivf.rot`, כשנבנה עם סיבוב), `baseSegmentId` (ה־base שה־quantizer שלו שימש delta). נגזר מה־segment, ולכן מחוץ לחבילה ול־digest שלה; `release-ivf` כותב אותו, ו־`install_package_with_ivf` מתקין לפיו יחד עם ה־segment (או `install_ivf`, ל־segment מלא שכבר מותקן) — §5.1, §5.3 |
 | `createdAt` | חותמת זמן |
 
 **ה־SHA-256 של בתי ה־manifest מתפרסם מחוץ לו**, ונמסר להתקנה כ־
@@ -391,11 +391,13 @@ section אחר הוא בדיוק הבתים של ה־segment המלא שממנו
 
 **הפצה והתקנה:** השחרור של segment כזה מפרסם את האינדקס שה־`IVF_BINDING` שלו נוקב בו, ורק
 אותו: `release-ivf` מסרב לאינדקס או לסיבוב אחרים (SHA-256 ו־CRC של הסיבוב). האינדקס אינו חלק
-מהחבילה ש־`install_package` מתקין — כמו לכל segment — אבל ל־segment בלי וקטורים הוא אינו
-אופציונלי: אחרי ההתקנה הדור אינו נפתח (`OpenFailed`, "keeps its vectors in its IVF index…
-none sits beside it"; delta נופל ל־`PREVIOUS`) עד ש־`install_ivf` מניח את האינדקס, ו־`install_ivf`
-מוצא את ה־segment ממסמך הדור, בלי לפתוח את הסט, ומסרב לאינדקס שאינו זה שה־segment נוקב בו.
-מארח שמוריד segment כזה מוריד איתו את האינדקס ומתקין את שניהם ברצף.
+מהחבילה ומה־digest שלה — כמו לכל segment — אבל ל־segment בלי וקטורים הוא אינו אופציונלי:
+segment כזה מותקן רק יחד עם האינדקס שלו, בהתקנה אחת (`install_package_with_ivf`, §5.3), שמפרסמת
+את הדור החדש רק כשהאינדקס, הסיבוב וטבלת ה־runs כבר לידו. `install_package` בלעדיהם מסרב
+(`PayloadMissing`) לפני שמשהו מתפרסם, וכך גם אינדקס או סיבוב שאינם אלה שה־segment נוקב בהם, ו־build
+בלי `faiss-ivf` (`InvalidInstallTarget`). דור בלי האינדקס אינו נפתח (`OpenFailed`, "keeps its vectors
+in its IVF index…"; delta נופל ל־`PREVIOUS`); הוא נוצר רק כש־scrub מניח טבלת runs פגומה בצד, ואז
+`install_ivf` — שמוצא את ה־segment ממסמך הדור, בלי לפתוח את הסט — מרפא אותו.
 
 ### 3.8 אינדקס בקודים קטנים (SQ4, PQ64)
 
@@ -572,9 +574,10 @@ SHA-256 מעל `"otzaria-vector-identity-v1\n"` ושורת `path=value\n` לכל
 └── incoming/                    מקום שבו המארח מניח הורדה כדי שההתקנה תיקח אותה
 ```
 
-קובצי ה־IVF אינם חלק מההתקנה: `install_ivf` מתקין אותם אחריה — עם ה־segment, מאוחר
-יותר, או לעולם לא — אחרי שבדק אותם מול ה־`ivf` של `<sid>.package.json` ומול ה־segment,
-ובנה את טבלת ה־runs (שבריר שנייה גם ל־11.5 מיליון slots). טבלת ה־runs רושמת את ה־CRC של
+קובצי ה־IVF מותקנים עם ה־segment, באותה התקנה (`install_package_with_ivf`, §5.3) — ול־segment
+בלי וקטורים רק כך — או, ליד segment מלא, אחריה או לעולם לא (`install_ivf`, מול ה־`ivf` של
+`<sid>.package.json`). שתיהן בודקות אותם מול ה־manifest ומול ה־segment, ובונות את טבלת ה־runs
+(שבריר שנייה גם ל־11.5 מיליון slots) ובודקות אותה. טבלת ה־runs רושמת את ה־CRC של
 ה־header של ה־segment (שמכיל את ה־CRC של כל section, ודרך BLOCK_CRCS של כל block) ואת
 טביעת האצבע של האינדקס, כך ש־sidecar אינו נפתח ליד בתים אחרים שקיבלו את שם הקובץ — שחרור
 שפורסם שוב באותו id — ולא ליד אינדקס אחר. sidecar שנדחה עולה במהירות, לא בתוצאות: ה־segment
@@ -620,7 +623,8 @@ SHA-256 מעל `"otzaria-vector-identity-v1\n"` ושורת `path=value\n` לכל
 ### 5.3 התקנה והחלה
 
 `install_package(dir, InstallSource { segment, manifest_json }, InstallExpectation, cancel)`,
-עם ה־lock:
+או `install_package_with_ivf(dir, source, IvfFiles { index, rotation }, expectation, cancel)`
+ל־segment וקובצי ה־IVF שה־`ivf` של ה־manifest מונה, עם ה־lock:
 
 1. ה־manifest מול ה־digest המפורסם; הזהות שלו מול זו שההתקנה מקבלת (`query_packages`
    בשייכות); `packageDigest` מול החבילה שהוא מתאר.
@@ -633,7 +637,10 @@ SHA-256 מעל `"otzaria-vector-identity-v1\n"` ושורת `path=value\n` לכל
 4. בדיקה: גודל, SHA-256, מבנה, header מול manifest, כל CRC של block — של הורדה שהמארח השאיר
    ב־`incoming/` במקום שבו היא נמצאת, אחרי שהוזרמה לדיסק, ושל כל segment אחר אחרי העתקה
    ל־`staging/`. ב־Windows קובץ מוזרם רק דרך handle שכותב, ולכן הורדה לקריאה בלבד מועתקת
-   ונשארת במקומה. → **Staged**
+   ונשארת במקומה. קובצי ה־IVF באותו אופן: גודל ו־SHA-256 מול ה־`ivf`, ל־segment בלי וקטורים
+   מול ה־`IVF_BINDING`, האינדקס מול ה־segment, וטבלת runs שנבנית ב־`staging/` ונבדקת. segment
+   בלי וקטורים בלי קובצי ה־IVF שלו — `PayloadMissing`; קבצים בלי `ivf` ב־manifest —
+   `MetadataUnusable`. → **Staged**
 5. delta: מעבר סדרתי אחד על המפתחות של ה־segments הישנים — tombstones ומפתחות שנשלחו מחדש
    מדליקים ביטי `.del`, ורשומות foreign מוצאות את ה־slots שלהן — עוד לפני שמשהו זז.
 6. העברה ל־`segments/`, בשם שהמזהה נותן; הורדה נלקחת רק עכשיו, וכל כישלון שאחרי זה מחזיר
@@ -643,7 +650,10 @@ SHA-256 מעל `"otzaria-vector-identity-v1\n"` ושורת `path=value\n` לכל
    הסט מגיש, והם לעולם אינם נכתבים מחדש, ולכן ההתקנה נדחית ב־`SegmentIdTaken` (§2.4) ושום
    דבר אינו משתנה. קובץ ששום דור שנפתח אינו מונה את הבתים שלו — פגום, או שרק דורות סגורים או
    שאינם נקראים מונים אותו — מוחלף, וזה תיקון, ופסק הדין מתיישב לבתים החדשים. דחיסה מציבה את
-   ה־segment שלה באותו כלל. → **Moved**
+   ה־segment שלה באותו כלל. ואז קובצי ה־IVF לידו, האינדקס אחרון; קובץ שכבר מחזיק אותם בתים
+   נשאר, והורדה שנלקחה חוזרת ל־`incoming/` בכישלון שאחרי זה, כמו ה־segment — רק ליד segment
+   שהוצב עכשיו: ליד segment שנשאר במקומו הם של דור חי. → **IvfPlaced**; ה־manifest נשמר
+   כ־`<sid>.package.json`. → **Moved**
 7. כתיבת דור חדש, שמספרו גבוה מכל דור שעל הדיסק — מזה שמצביע מונה, מזה שרק מצביע שאינו
    נקרא יכול היה למנות, ומזה שקריסה השאירה — ולכן הוא לעולם אינו נכתב על דור קיים. המספר
    האחרון, `u64::MAX`, ששום התקנה אינה כותבת, אינו נספר כשרק מצביע מונה אותו ושום דור כזה
@@ -671,6 +681,7 @@ base מחליף את הסט כולו.
 | קריסה אחרי | מה נשאר | מה הפתיחה הבאה עושה |
 |---|---|---|
 | Staged | קובץ ב־`staging/`, או ההורדה במקומה ב־`incoming/` | שחזור מוחק את `staging/`, וההורדה נשארת; הדור הישן נפתח |
+| IvfPlaced | segment וקובצי IVF ששום דור אינו מונה — הורדות, אם נלקחו | הדור הישן נפתח; האשפה נאספת |
 | Moved | segment ש־שום דור אינו מונה — הורדה, אם נלקחה | הדור הישן נפתח; האשפה נאספת |
 | GenerationWritten | דור חדש ששום מצביע אינו מונה | הדור הישן נפתח; האשפה נאספת |
 | PreviousWritten | `PREVIOUS` = הדור שההתקנה נבנתה עליו — וב־base של מודל אחר לא נכתב, ונשאר כשהיה; `CURRENT` כשהיה | הדור הישן נפתח |

@@ -360,10 +360,12 @@ with `--rotation`, the `.ivf.rot` of an index built with `--rotate`; for a delta
 whose quantizer it reused, from the build's `.ivf.json`. A delta should reuse the published
 base's quantizer (`--base-index`): its codes are then the ones that base would hold, and it
 is not clustered on its own few vectors. Publish `<id>.ivf.faiss` (and `.ivf.rot`) beside
-the segment's files; the runs table is not published. A client installs the segment, then
-calls `install_ivf` with the downloaded index: it is checked against the manifest the
-install kept and against the segment, its runs table is built there (about 0.1 s for the
-11.5M-slot base), and the files are placed beside the segment.
+the segment's files; the runs table is not published. A client installs the segment and
+the downloaded index together with `install_package_with_ivf`: the index is checked against
+the manifest and the segment, its runs table is built there (about 0.1 s for the 11.5M-slot
+base), and the files are placed beside the segment before the new generation is published.
+A vectorless segment installs only this way. `install_ivf` adds an index to a full segment
+already installed.
 
 A segment a device compacts is never published, so no index is published for it. When
 every segment compacted has an index, all on one quantizer — a base's and deltas built with

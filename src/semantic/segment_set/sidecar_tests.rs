@@ -6,7 +6,8 @@ use crate::semantic::oxv::codec::Codec;
 use crate::semantic::oxv::testing::{random_books, spec, write_segment, Random, TempDir};
 use crate::semantic::segment_set::files::sha256_hex;
 use crate::semantic::segment_set::{
-    install_package, InstallExpectation, InstallSource, ReleaseIvf, SegmentSet,
+    install_package, install_package_with_ivf, InstallExpectation, InstallSource, IvfFiles,
+    ReleaseIvf, SegmentSet,
 };
 use crate::semantic::versioning::{test_identity, test_provenance, IndexVersion, StoreIdentity};
 
@@ -46,15 +47,16 @@ fn digest(path: &Path) -> ReleaseSegment {
     }
 }
 
-/// A base of five books installed at `work/vectors`, its release naming the index at
+/// A base of five books released in `work/release`, its release naming the index at
 /// `published` — and the rotation file at `rotation`, if any — as `release-ivf` names it,
-/// or, `checked` false, as a manifest written by hand would; and the segment's id.
-fn installed_with(
+/// or, `checked` false, as a manifest written by hand would: the segment, the release
+/// manifest and the segment's id.
+fn released(
     work: &TempDir,
     published: &Path,
     rotation: Option<&Path>,
     checked: bool,
-) -> (PathBuf, String) {
+) -> (PathBuf, PathBuf, String) {
     let mut random = Random(3);
     let mut books = random_books(&mut random, 5, 40, DIM, 0);
     books[1].extras = vec![(100, 3), (101, 150)];
@@ -89,6 +91,17 @@ fn installed_with(
         manifest.ivf.as_ref().map(|ivf| (&ivf.index, ivf.nlist)),
         Some((&digest(published), NLIST as u32))
     );
+    (path, release, manifest.segment_id)
+}
+
+/// [`released`], installed at `work/vectors` without its index.
+fn installed_with(
+    work: &TempDir,
+    published: &Path,
+    rotation: Option<&Path>,
+    checked: bool,
+) -> (PathBuf, String) {
+    let (path, release, id) = released(work, published, rotation, checked);
     let dir = work.join("vectors");
     install_package(
         &dir,
@@ -96,14 +109,18 @@ fn installed_with(
             segment: &path,
             manifest_json: &fs::read_to_string(&release).unwrap(),
         },
-        &InstallExpectation {
-            identity: identity(),
-            published_manifest_sha256: None,
-        },
+        &expectation(),
         &CancellationToken::new(),
     )
     .unwrap();
-    (dir, manifest.segment_id)
+    (dir, id)
+}
+
+fn expectation() -> InstallExpectation {
+    InstallExpectation {
+        identity: identity(),
+        published_manifest_sha256: None,
+    }
 }
 
 fn installed(work: &TempDir, published: &Path, rotation: Option<&Path>) -> (PathBuf, String) {
@@ -248,4 +265,121 @@ fn an_index_of_another_segment_or_a_release_without_one_is_refused() {
         error.to_string().contains("publishes no IVF index"),
         "{error}"
     );
+}
+
+/// A full segment's release installs with its index in one install: the generation that
+/// publishes the segment finds the index and its runs table beside it.
+#[test]
+fn a_full_release_installs_with_its_index_in_one_install() {
+    let work = TempDir::new("ivf_install_with_package");
+    let published = index(&work, "published.ivf.faiss", 200, 7);
+    let (segment, release, id) = released(&work, &published, None, true);
+    let json = fs::read_to_string(&release).unwrap();
+    let dir = work.join("vectors");
+    let install = |json: &str| {
+        install_package_with_ivf(
+            &dir,
+            &InstallSource {
+                segment: &segment,
+                manifest_json: json,
+            },
+            &IvfFiles {
+                index: &published,
+                rotation: None,
+            },
+            &expectation(),
+            &CancellationToken::new(),
+        )
+    };
+
+    // A release that names no index is refused, and nothing published.
+    let mut unnamed: ReleaseManifest = serde_json::from_str(&json).unwrap();
+    unnamed.ivf = None;
+    let error = install(&unnamed.to_json()).unwrap_err();
+    assert!(
+        error.to_string().contains("publishes no IVF index"),
+        "{error}"
+    );
+    assert!(!dir.join("CURRENT").exists());
+
+    let report = install(&json).unwrap();
+    let ivf = report.ivf.unwrap();
+    assert_eq!(
+        (ivf.segment_id.as_str(), ivf.index_bytes),
+        (id.as_str(), fs::metadata(&published).unwrap().len())
+    );
+    assert_eq!(
+        fs::read(beside(&dir, &id, "ivf.faiss")).unwrap(),
+        fs::read(&published).unwrap()
+    );
+    let set = SegmentSet::open(&dir).unwrap();
+    let layout = IvfLayout::open(&beside(&dir, &id, "ivf.faiss")).unwrap();
+    let runs = Runs::open(&beside(&dir, &id, "ivf.runs"), &layout, &set.segments()[0]).unwrap();
+    assert_eq!(runs.run_count() as u64, ivf.runs);
+    assert!(fs::read_dir(dir.join(STAGING_DIR)).map_or(true, |mut d| d.next().is_none()));
+    drop(set);
+
+    // Installed again over itself, the files in place are kept.
+    install(&json).unwrap();
+    assert!(Runs::open(
+        &beside(&dir, &id, "ivf.runs"),
+        &layout,
+        &SegmentSet::open(&dir).unwrap().segments()[0]
+    )
+    .is_ok());
+}
+
+/// A build that searches no IVF index installs no vectorless segment, with its index or
+/// without: the set it would publish could not open.
+#[cfg(not(feature = "faiss-ivf"))]
+#[test]
+fn a_build_without_ivf_search_installs_no_vectorless_segment() {
+    use crate::semantic::ivf::strip::strip_beside;
+    let work = TempDir::new("ivf_install_vectorless_no_faiss");
+    let published = index(&work, "published.ivf.faiss", 200, 8);
+    let (segment, _, _) = released(&work, &published, None, true);
+    fs::copy(&published, segment.with_extension("ivf.faiss")).unwrap();
+    let full = crate::semantic::oxv::reader::Segment::open(&segment).unwrap();
+    let out = work.join("stripped");
+    fs::create_dir_all(&out).unwrap();
+    let stripped = strip_beside(&full, &out).unwrap();
+    let manifest = ReleaseManifest::for_segment(
+        &stripped.segment,
+        &identity(),
+        Codec::f32(DIM).unwrap().params_sha256(),
+        test_provenance(),
+        "2026-12-18T00:00:00Z".to_string(),
+    );
+    let release = out.join(RELEASE_FILE);
+    fs::write(&release, manifest.to_json()).unwrap();
+    fs::copy(&stripped.segment.path, out.join(SEGMENT_FILE)).unwrap();
+    let (manifest, _) = release_with_ivf(&release, &stripped.index, None, &release).unwrap();
+    let dir = work.join("vectors");
+    let json = manifest.to_json();
+    let source = InstallSource {
+        segment: &stripped.segment.path,
+        manifest_json: &json,
+    };
+    let error =
+        install_package(&dir, &source, &expectation(), &CancellationToken::new()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SemanticSearchError::Artifact(ArtifactError::PayloadMissing { .. })
+        ),
+        "{error}"
+    );
+    let error = install_package_with_ivf(
+        &dir,
+        &source,
+        &IvfFiles {
+            index: &stripped.index,
+            rotation: None,
+        },
+        &expectation(),
+        &CancellationToken::new(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("faiss-ivf"), "{error}");
+    assert!(!dir.join("CURRENT").exists());
 }

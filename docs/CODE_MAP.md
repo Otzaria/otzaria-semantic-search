@@ -510,6 +510,10 @@ otzaria-semantic-search/
   - `install_package` — segment ו-manifest של שחרור, לפי §5.3 של החוזה: אימות, staging,
     העברה, delta שנפתר במעבר אחד על המפתחות הישנים, דור חדש, החלפת מצביעים, אשפה.
     `ApplyReport` מדווח, ו-`already_applied` הוא delta שהסט כבר בלע.
+  - `install_package_with_ivf` — אותה התקנה, יחד עם קובצי ה-IVF (`IvfFiles`) שה-manifest מונה:
+    נבדקים ב-staging, טבלת ה-runs נבנית ונבדקת, והם מוצבים ליד ה-segment לפני שהדור מתפרסם.
+    segment בלי וקטורים מותקן רק כך. `install_ivf` (ב-`sidecar`) — אינדקס ל-segment שכבר
+    מותקן, ותיקון אחרי scrub.
   - `compact` — `CompactionPolicy` מחליטה, `LiveKeySource` מעגן מחדש; `CompactionReport`.
   - `info(dir)` ו-`scrub(dir)` — בלי מודל: מה מותקן, וקריאת כל block וכל טבלת runs; טבלה
     פגומה מונחת בצד (`<id>.ivf.runs.corrupt`).

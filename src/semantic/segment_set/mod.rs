@@ -15,6 +15,7 @@
 //! |---|---|---|
 //! | [`SegmentSet::open`] | the directory | nothing, unless it can clean up after a crash |
 //! | [`install_package`] | a segment and its release manifest | a new generation |
+//! | [`install_package_with_ivf`] | the same, and the IVF files the manifest names | a new generation, the index beside its segment |
 //! | [`compact()`] | the set, optionally the live index's keys | a new generation of one segment |
 //! | [`retire_previous`] | the directory | drops `PREVIOUS`, and its garbage with it |
 //! | [`info()`] | the directory | nothing |
@@ -47,8 +48,8 @@ mod vectorless_tests;
 
 pub use compact::{compact, CompactionPolicy, CompactionReport};
 pub use install::{
-    install_package, ApplyReport, InstallExpectation, InstallSource, ReleaseFile, ReleaseIvf,
-    ReleaseManifest, ReleaseSegment,
+    install_package, install_package_with_ivf, ApplyReport, InstallExpectation, InstallSource,
+    IvfFiles, ReleaseFile, ReleaseIvf, ReleaseManifest, ReleaseSegment,
 };
 pub use sidecar::{install_ivf, IvfInstallReport, IvfSource};
 

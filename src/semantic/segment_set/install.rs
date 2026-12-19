@@ -9,12 +9,14 @@
 //!    set stands and shares its codec epoch;
 //! 3. **verify** the segment: its SHA-256 and size, its structure, its header against the
 //!    manifest, every block CRC — a download the host left in `incoming/` flushed and read
-//!    where it lies, any other segment copied to `staging/` first;
+//!    where it lies, any other segment copied to `staging/` first — and, given them, the IVF
+//!    files its manifest names ([`install_package_with_ivf`]) the same way, with the runs
+//!    table built from them and verified; a vectorless segment is refused without them;
 //! 4. **resolve keys**, for a delta: one sequential pass over the older segments' keys marks
 //!    the slots its tombstones and its own slots supersede, and finds where its foreign
 //!    records resolve;
-//! 5. **place** it in `segments/` — a download is taken only now, and given back should
-//!    anything after it fail;
+//! 5. **place** it in `segments/`, and its IVF files beside it — a download is taken only
+//!    now, and given back should anything after it fail;
 //! 6. **write a new generation**, numbered past every one on disk — its `.del` and `.links`
 //!    files and `set.json`;
 //! 7. **flip** — `PREVIOUS` ← the generation the install was built on, the one the set
@@ -29,6 +31,10 @@ use super::files::{
     sync_file, sync_set_dir, write_atomically, write_pointer, Deleted, DerivedFile, Placed,
     Pointer, SetDocument, SetLock, SetSegment, SetStats, CURRENT, INCOMING_DIR, PREVIOUS,
     SEGMENTS_DIR, SET_FILE, SET_FORMAT, SET_FORMAT_VERSION, STAGING_DIR,
+};
+use super::sidecar::{
+    build_checked_runs, check_rotation_given, copy_checked, place_sidecars, IvfInstallReport,
+    StagedIvf,
 };
 use super::{collect_garbage, recover, retry, space, CompactionPolicy, SegmentSet};
 use crate::cancellation::CancellationToken;
@@ -50,7 +56,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `format` of a release manifest.
 pub const RELEASE_FORMAT: &str = "otzaria-vectors-release";
@@ -93,7 +99,8 @@ pub struct ReleaseManifest {
     /// Optional build strategy, replayed by G8; not needed to decode the segment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_encoding: Option<serde_json::Value>,
-    /// The IVF index published beside the segment, for [`install_ivf`](super::install_ivf).
+    /// The IVF index published beside the segment, for [`install_package_with_ivf`] (or,
+    /// added to a segment already installed, [`install_ivf`](super::install_ivf)).
     /// Derived from the segment and optional, so outside the package and its digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ivf: Option<ReleaseIvf>,
@@ -220,6 +227,16 @@ pub struct InstallSource<'a> {
     pub manifest_json: &'a str,
 }
 
+/// The IVF files a release names beside its segment ([`ReleaseManifest::ivf`]), downloaded
+/// and uncompressed. Inside [`incoming_dir`](super::incoming_dir) they are taken as the
+/// segment is.
+#[derive(Debug, Clone, Copy)]
+pub struct IvfFiles<'a> {
+    pub index: &'a Path,
+    /// For an index built with a rotation, and only for one.
+    pub rotation: Option<&'a Path>,
+}
+
 /// What this installation requires of a release.
 #[derive(Debug, Clone)]
 pub struct InstallExpectation {
@@ -251,6 +268,8 @@ pub struct ApplyReport {
     pub needs_compaction: bool,
     /// The set already stood at or past the release's version; nothing changed.
     pub already_applied: bool,
+    /// The IVF index installed with the segment.
+    pub ivf: Option<IvfInstallReport>,
 }
 
 /// The points an install — or a retirement of `PREVIOUS` — can be cut off at, for the tests
@@ -258,6 +277,8 @@ pub struct ApplyReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     Staged,
+    /// The IVF files are beside the placed segment; no provenance or generation yet.
+    IvfPlaced,
     Moved,
     GenerationWritten,
     PreviousWritten,
@@ -306,10 +327,44 @@ pub(super) fn reached(step: Step) -> Result<(), ArtifactError> {
 /// stands or is of another codec epoch; [`ArtifactError::PayloadChecksumFailed`] and
 /// [`ArtifactError::ManifestDisagreesWithPayload`] for a segment that is not the one the
 /// manifest describes; [`VectorStoreError::Corrupted`] for one whose bytes are damaged;
-/// [`ArtifactError::InsufficientSpace`]; [`SemanticSearchError::Cancelled`].
+/// [`ArtifactError::InsufficientSpace`]; [`SemanticSearchError::Cancelled`];
+/// [`ArtifactError::PayloadMissing`] for a vectorless segment, which installs only with its
+/// index, through [`install_package_with_ivf`].
 pub fn install_package(
     dir: &Path,
     source: &InstallSource<'_>,
+    expect: &InstallExpectation,
+    cancel: &CancellationToken,
+) -> Result<ApplyReport, SemanticSearchError> {
+    install(dir, source, None, expect, cancel)
+}
+
+/// [`install_package`], and the IVF index its manifest names beside the segment, in one
+/// install: each file is checked against the manifest — and, for a vectorless segment,
+/// against the index its `IVF_BINDING` names — the runs table is built from the index and
+/// the segment and verified, and the new generation is published only once all of it is in
+/// place. A crash or a failure anywhere before the flip leaves the generation that was live.
+///
+/// # Errors
+///
+/// Those of [`install_package`], and [`ArtifactError::MetadataUnusable`] for a release that
+/// names no index; [`ArtifactError::PayloadChecksumFailed`] and
+/// [`ArtifactError::ManifestDisagreesWithPayload`] for files that are not the ones it names,
+/// or an index that does not describe the segment.
+pub fn install_package_with_ivf(
+    dir: &Path,
+    source: &InstallSource<'_>,
+    ivf: &IvfFiles<'_>,
+    expect: &InstallExpectation,
+    cancel: &CancellationToken,
+) -> Result<ApplyReport, SemanticSearchError> {
+    install(dir, source, Some(ivf), expect, cancel)
+}
+
+fn install(
+    dir: &Path,
+    source: &InstallSource<'_>,
+    ivf: Option<&IvfFiles<'_>>,
     expect: &InstallExpectation,
     cancel: &CancellationToken,
 ) -> Result<ApplyReport, SemanticSearchError> {
@@ -336,6 +391,19 @@ pub fn install_package(
             }
         })?;
     check_manifest(&manifest, expect)?;
+    if let Some(files) = ivf {
+        let Some(published) = &manifest.ivf else {
+            return Err(ArtifactError::MetadataUnusable {
+                path: source.segment.display().to_string(),
+                reason: format!(
+                    "segment {}'s release publishes no IVF index",
+                    manifest.segment_id
+                ),
+            }
+            .into());
+        };
+        check_rotation_given(&manifest.segment_id, published, files.rotation.is_some())?;
+    }
 
     // The set as `open` sees it — `CURRENT`'s generation, or `PREVIOUS`'s when that one does
     // not open — whenever either pointer is there to read, or to fail to.
@@ -367,29 +435,12 @@ pub fn install_package(
     let base = current.as_ref().map(|set| set.pointer().clone());
     let current = current.filter(|_| manifest.kind == PackageKind::Delta);
 
-    // 3. Verify the segment. A download the host left in `incoming/` is flushed and verified
-    // where it lies, and taken only when its segment is placed: an install that does not
-    // happen leaves it where it was. Windows flushes a file only through a handle that can
-    // write, so a download it cannot open so is copied, as a segment from anywhere is.
+    // 3. Verify the segment, and the IVF files given. A download the host left in `incoming/`
+    // is flushed and verified where it lies, and taken only when its segment is placed: an
+    // install that does not happen leaves it where it was.
     let staging = dir.join(STAGING_DIR);
     let incoming = dir.join(INCOMING_DIR);
-    let in_incoming = source
-        .segment
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .zip(incoming.canonicalize().ok())
-        .is_some_and(|(parent, incoming)| parent == incoming);
-    let taking = in_incoming
-        && match flush_in_place(source.segment) {
-            Ok(()) => true,
-            Err(error) => {
-                log::info!(
-                    "{} cannot be flushed where it lies ({error}); it is copied",
-                    source.segment.display()
-                );
-                false
-            }
-        };
+    let taking = takes(&incoming, source.segment);
     let (staged, sha256) = if taking {
         (
             source.segment.to_path_buf(),
@@ -428,11 +479,12 @@ pub fn install_package(
         }
         .into());
     }
-    {
+    let staged_ivf = {
         let segment = Segment::open(&staged)?;
         check_header(&manifest, &segment)?;
         segment.verify_blocks(cancel, |_| {})?;
-    }
+        stage_ivf(dir, &manifest, &segment, ivf, cancel)?
+    };
     reached(Step::Staged)?;
 
     // 4. Resolve keys, for a delta, against the set it applies to — the segment read where it
@@ -489,7 +541,12 @@ pub fn install_package(
 
     // 6–8: the new generation, the flip, the garbage. Should any of it fail, a download whose
     // segment was placed goes back where the host left it.
+    let mut moved = Vec::new();
     let published = (|| {
+        if let Some(staged) = &staged_ivf {
+            place_sidecars(dir, &manifest.segment_id, staged, &mut moved, cancel)?;
+            reached(Step::IvfPlaced)?;
+        }
         let provenance_path = dir
             .join(SEGMENTS_DIR)
             .join(format!("{}.package.json", manifest.segment_id));
@@ -501,14 +558,27 @@ pub fn install_package(
     let document = match published {
         Ok(document) => document,
         Err(error) => {
-            if taking && placed != Placed::Kept {
-                let placed_at = dir.join(segment_file(&manifest.segment_id));
-                if let Err(back) = retry::rename(&placed_at, source.segment) {
-                    log::warn!(
-                        "{} could not go back to {}: {back}",
-                        placed_at.display(),
-                        source.segment.display()
-                    );
+            // Only beside a segment placed here: beside one kept, the files are a live
+            // segment's. A copy is garbage; a download goes back where the host left it.
+            if placed != Placed::Kept {
+                let mut downloads: Vec<_> = moved
+                    .into_iter()
+                    .filter(|(from, _)| !from.starts_with(&staging))
+                    .collect();
+                if taking {
+                    downloads.push((
+                        source.segment.to_path_buf(),
+                        dir.join(segment_file(&manifest.segment_id)),
+                    ));
+                }
+                for (back, placed_at) in downloads {
+                    if let Err(error) = retry::rename(&placed_at, &back) {
+                        log::warn!(
+                            "{} could not go back to {}: {error}",
+                            placed_at.display(),
+                            back.display()
+                        );
+                    }
                 }
             }
             return Err(error);
@@ -518,6 +588,9 @@ pub fn install_package(
         // The same segment, installed before and still on disk — mapped, perhaps: the staged
         // copy, or the host's download, is not needed.
         let _ = retry::remove_file(&staged);
+    }
+    if let Some(staged) = &staged_ivf {
+        staged.remove_leftovers();
     }
 
     let bytes_on_disk = document.stats.bytes;
@@ -560,6 +633,11 @@ pub fn install_package(
         bytes_on_disk,
         needs_compaction: CompactionPolicy::default().wants(&info).is_some(),
         already_applied: false,
+        ivf: staged_ivf.map(|staged| IvfInstallReport {
+            segment_id: manifest.segment_id.clone(),
+            index_bytes: manifest.ivf.as_ref().map_or(0, |ivf| ivf.index.size),
+            runs: staged.runs_count,
+        }),
     })
 }
 
@@ -652,6 +730,7 @@ fn check_delta_applies(
             bytes_on_disk: info.bytes_on_disk,
             needs_compaction: info.needs_compaction,
             already_applied: true,
+            ivf: None,
         }));
     }
     if manifest.from_library_version != stands {
@@ -1057,6 +1136,136 @@ pub(crate) fn falls_back_to(newer: &IndexVersion, older: &IndexVersion) -> bool 
             mismatch.field == IdentityField::QueryPackages
                 || mismatch.field.group() == IdentityGroup::Store
         })
+}
+
+/// Whether the set takes `path` where it lies: a download the host left in `incoming`,
+/// flushed there. Windows flushes a file only through a handle that can write, so one it
+/// cannot open so is copied, as a file from anywhere is.
+fn takes(incoming: &Path, path: &Path) -> bool {
+    let in_incoming = path
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(incoming.canonicalize().ok())
+        .is_some_and(|(parent, incoming)| parent == incoming);
+    in_incoming
+        && match flush_in_place(path) {
+            Ok(()) => true,
+            Err(error) => {
+                log::info!(
+                    "{} cannot be flushed where it lies ({error}); it is copied",
+                    path.display()
+                );
+                false
+            }
+        }
+}
+
+/// Check the IVF files given for `segment` against its manifest and against it, and build
+/// their runs table in `staging/`: what is to be placed beside it. A vectorless segment is
+/// refused without them, and by a build that searches no index.
+fn stage_ivf(
+    dir: &Path,
+    manifest: &ReleaseManifest,
+    segment: &Segment,
+    files: Option<&IvfFiles<'_>>,
+    cancel: &CancellationToken,
+) -> Result<Option<StagedIvf>, SemanticSearchError> {
+    let id = &manifest.segment_id;
+    let (files, published) = match (files, &manifest.ivf) {
+        (Some(files), Some(published)) => (files, published),
+        _ if segment.ivf_binding().is_some() => {
+            return Err(ArtifactError::PayloadMissing {
+                payload: format!("{id}.ivf.faiss, the IVF index vectorless segment {id} names"),
+            }
+            .into())
+        }
+        _ => return Ok(None),
+    };
+    #[cfg(not(feature = "faiss-ivf"))]
+    if segment.ivf_binding().is_some() {
+        return Err(ArtifactError::InvalidInstallTarget {
+            reason: format!(
+                "segment {id} keeps its vectors in its IVF index, and this build searches none \
+                 (feature faiss-ivf)"
+            ),
+        }
+        .into());
+    }
+    let staging = dir.join(STAGING_DIR);
+    fs::create_dir_all(&staging).map_err(io_error(format!("creating {}", staging.display())))?;
+    let incoming = dir.join(INCOMING_DIR);
+    let staged = |extension: &str| staging.join(format!("{id}.{extension}"));
+    let mut copies = Vec::new();
+    let result = (|| {
+        let mut stage = |from: &Path, to: PathBuf, expected: &ReleaseSegment| {
+            if !takes(&incoming, from) {
+                if let Some(available) = space::available(dir) {
+                    if available < expected.size {
+                        return Err(SemanticSearchError::from(
+                            ArtifactError::InsufficientSpace {
+                                needed: expected.size,
+                                available,
+                            },
+                        ));
+                    }
+                }
+                copies.push(to.clone());
+                copy_checked(from, &to, expected, cancel)?;
+                return Ok(to);
+            }
+            let size = fs::metadata(from)
+                .map_err(io_error(format!("inspecting {}", from.display())))?
+                .len();
+            let name = from.display().to_string();
+            if size != expected.size {
+                return Err(ArtifactError::ManifestDisagreesWithPayload {
+                    reason: format!(
+                        "{name} is {size} bytes, and its manifest declares {}",
+                        expected.size
+                    ),
+                }
+                .into());
+            }
+            let sha256 = hash_file(from, cancel)?;
+            if sha256 != expected.sha256 {
+                return Err(ArtifactError::PayloadChecksumFailed {
+                    payload: name,
+                    expected: expected.sha256.clone(),
+                    actual: sha256,
+                }
+                .into());
+            }
+            Ok(from.to_path_buf())
+        };
+        let index = stage(files.index, staged("ivf.faiss"), &published.index)?;
+        let rotation = match (files.rotation, &published.rotation) {
+            (Some(from), Some(expected)) => Some(stage(from, staged("ivf.rot"), expected)?),
+            _ => None,
+        };
+        let runs = staged("ivf.runs");
+        copies.push(runs.clone());
+        let runs_count = build_checked_runs(
+            segment,
+            id,
+            published,
+            &index,
+            rotation.as_deref(),
+            &runs,
+            cancel,
+        )?;
+        Ok(StagedIvf {
+            index,
+            rotation,
+            runs,
+            runs_count,
+        })
+    })();
+    if result.is_err() {
+        for copy in &copies {
+            let _ = retry::remove_file(copy);
+        }
+    }
+    result.map(Some)
 }
 
 /// Flush a file the host wrote, where it lies, before the set takes it. Unix flushes through
