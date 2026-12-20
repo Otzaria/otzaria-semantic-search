@@ -3,7 +3,7 @@
 These are binding for every change to vector search, its index, its updates and its
 builds. A design that misses one is not done, however well it does on the others.
 
-## The six requirements
+## The requirements
 
 1. **A simple, tried-and-tested library.** FAISS's built-in features only: no custom
    rebalancing, no from-scratch index or search code. A small patch to the library only
@@ -17,6 +17,10 @@ builds. A design that misses one is not done, however well it does on the others
 5. **Search unnoticeable on low-end devices.** Not a 1 ms target; a cold first search may
    be a little slower.
 6. **Every platform the app ships on:** Windows, macOS, Linux, Android and iOS.
+7. **In step with the library's own updates.** `seforim.db` book and line ids are internal
+   and can change between library versions: after a library update every vector must
+   still map to the right line, semantic deltas must stay small, and a removed or
+   renumbered line must never come back as a stale result.
 
 ## How we work
 
