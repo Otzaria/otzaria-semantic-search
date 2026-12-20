@@ -297,7 +297,9 @@ pub(super) fn compact_with(
     let index_width = carried
         .as_ref()
         .map_or(0, |carried| carried.layouts[0].code_size() as u64 + 8);
-    let estimate = info.slots_live * (width + index_width + 20) + (64 << 10);
+    // A vectorless segment stores no vectors: its index holds them.
+    let stored = if vectorless { 0 } else { width };
+    let estimate = info.slots_live * (stored + index_width + 20) + (64 << 10);
     let needed = (estimate as f64 * policy.min_free_space_factor) as u64;
     if let Some(available) = space::available(dir) {
         if available < needed {
