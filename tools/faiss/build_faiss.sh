@@ -104,7 +104,11 @@ native() {
 # Runs "$@" with its output in $work/$1.log, printing the tail if it fails.
 logged() {
   local name="$1"; shift
-  "$@" >"$work/$name.log" 2>&1 || { tail -60 "$work/$name.log" >&2; die "$name failed; log: $work/$name.log"; }
+  "$@" >"$work/$name.log" 2>&1 || {
+    grep -n -m 20 -E 'Error [0-9]|error:|\*\*\*' "$work/$name.log" >&2
+    tail -60 "$work/$name.log" >&2
+    die "$name failed; log: $work/$name.log"
+  }
 }
 
 # Clones $3 at tag $2 into $1 unless $1 exists, then insists on commit $4. Further
@@ -227,7 +231,9 @@ openblas_make() {
   local flags=(NOFORTRAN=1 C_LAPACK=1 NO_SHARED=1 USE_THREAD=0 USE_OPENMP=0 "$@")
   # Whatever an earlier run left was built with other settings, maybe another compiler.
   logged openblas-clean make -C "$tree" clean
-  logged openblas-build make -C "$tree" -j"$jobs" "${flags[@]}" libs netlib
+  # One target a run: `libs netlib` in one parallel make races on ubuntu-latest.
+  logged openblas-libs make -C "$tree" -j"$jobs" "${flags[@]}" libs
+  logged openblas-netlib make -C "$tree" -j"$jobs" "${flags[@]}" netlib
   logged openblas-install make -C "$tree" "${flags[@]}" PREFIX="$prefix" install
 }
 
