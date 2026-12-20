@@ -2,7 +2,8 @@
 
 The requirements in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) are binding for every
 change to vector search, its index, its updates and its builds — for people and for AI
-agents alike. Read them before designing anything there.
+agents alike. Read them before designing anything there. Among them: semantic search
+depends on `seforim.db` alone, never on the lexical search (requirement 8).
 
 Conventions:
 

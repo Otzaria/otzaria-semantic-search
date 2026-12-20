@@ -21,6 +21,11 @@ builds. A design that misses one is not done, however well it does on the others
    and can change between library versions: after a library update every vector must
    still map to the right line, semantic deltas must stay small, and a removed or
    renumbered line must never come back as a stale result.
+8. **Self-contained.** Semantic search depends only on `seforim.db`, not on the lexical
+   (Tantivy) search: the corpus and the display text come from `seforim.db`, vectors are
+   keyed on something that survives library updates, and hybrid results are merged only
+   through a shared stable key. The repository must be usable on its own by anyone who
+   uses `seforim.db`.
 
 ## How we work
 
