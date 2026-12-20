@@ -847,7 +847,10 @@ impl Carried {
                 .and_then(|table| table.verify(&layout, target))
                 .map_err(|error| error.to_string())?;
             drop(layout);
-            fs::File::open(&runs)
+            // Windows flushes a file only through a handle that may write it.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&runs)
                 .and_then(|file| files::sync_file(&file, &runs))
                 .map_err(|error| error.to_string())?;
             if let Some(rotation) = &self.rotation {
