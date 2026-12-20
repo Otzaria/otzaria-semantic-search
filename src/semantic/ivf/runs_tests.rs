@@ -361,3 +361,19 @@ fn a_table_opens_only_beside_the_bytes_and_the_index_it_was_built_from() {
     let reason = refusal(&path, &bytes, &layout_b, &segment_a);
     assert!(reason.contains("another index"), "{reason}");
 }
+
+#[test]
+fn a_table_written_in_bounded_memory_is_the_built_one_byte_for_byte() {
+    for seed in 0..4 {
+        let dir = TempDir::new(&format!("ivf_runs_bounded_{seed}"));
+        let (_, _, segment, layout) = fixture(&dir, 40 + seed);
+        let path = dir.join(&format!("bounded-{seed}.ivf.runs"));
+        let count = write_runs_bounded(&layout, &segment, &path).unwrap();
+        let built = build_runs(&layout, &segment).unwrap();
+        assert_eq!(count, built.run_count() as u64);
+        assert_eq!(std::fs::read(&path).unwrap(), built.to_bytes());
+        Runs::check_written(&path).unwrap();
+        let opened = Runs::open(&path, &layout, &segment).unwrap();
+        opened.verify(&layout, &segment).unwrap();
+    }
+}

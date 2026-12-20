@@ -766,6 +766,160 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
     })
 }
 
+/// [`build_runs`]' table written straight to `path`, in memory that does not grow with the
+/// runs: each book's runs are counted first, then made again batch by batch and streamed,
+/// each checked as [`Runs::verify`] checks them. The runs written.
+///
+/// # Errors
+///
+/// As [`build_runs`]', [`VectorStoreError::Corrupted`] for runs that fail their checks, and
+/// [`VectorStoreError::CommitFailed`] when the file cannot be written.
+pub fn write_runs_bounded(
+    layout: &IvfLayout,
+    segment: &Segment,
+    path: &Path,
+) -> Result<u64, VectorStoreError> {
+    let corrupted = |reason: String| VectorStoreError::Corrupted {
+        reason: format!(
+            "IVF index {} does not match segment {}: {reason}",
+            layout.path().display(),
+            segment.path().display()
+        ),
+    };
+    let places = places(layout, segment.slot_count()).map_err(corrupted)?;
+    let books = segment.books();
+    let runs_of = |index: usize| -> Result<Vec<Run>, String> {
+        let book = &books[index];
+        let runs = book_runs(
+            book.slots
+                .clone()
+                .map(|slot| places.of(slot))
+                .chain(
+                    book.extras
+                        .clone()
+                        .map(|extra| places.of(segment.extra(extra).0)),
+                )
+                .collect(),
+        );
+        let covered: u64 = runs.iter().map(|run| u64::from(run.count)).sum();
+        let primary = u64::from(book.slots.end - book.slots.start);
+        let extras = u64::from(book.extras.end - book.extras.start);
+        match runs.iter().find(|run| !run.inside(layout)) {
+            Some(run) => Err(format!("book {index}'s run {run:?} is outside its list")),
+            None if covered < primary || covered > primary + extras => Err(format!(
+                "book {index}'s runs cover {covered} slot(s), for {primary} primary and {extras} \
+                 extra record(s)"
+            )),
+            None => Ok(runs),
+        }
+    };
+    // Books `range`'s runs, made on every core, in order.
+    let make = |range: std::ops::Range<usize>| -> Result<Vec<Vec<Run>>, String> {
+        let shares = threads().min(range.len()).max(1);
+        let per = range.len().div_ceil(shares).max(1);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = range
+                .clone()
+                .step_by(per)
+                .map(|first| {
+                    let end = (first + per).min(range.end);
+                    scope.spawn(move || (first..end).map(runs_of).collect::<Result<Vec<_>, _>>())
+                })
+                .collect();
+            let mut all = Vec::with_capacity(range.len());
+            for worker in workers {
+                all.extend(worker.join().expect("a runs worker panicked")?);
+            }
+            Ok(all)
+        })
+    };
+    let counts: Vec<u64> = {
+        let mut counts = Vec::with_capacity(books.len());
+        const COUNTED: usize = 4096;
+        for first in (0..books.len()).step_by(COUNTED) {
+            let end = (first + COUNTED).min(books.len());
+            counts.extend(
+                make(first..end)
+                    .map_err(corrupted)?
+                    .iter()
+                    .map(|runs| runs.len() as u64),
+            );
+        }
+        counts
+    };
+    let mut book_start = Vec::with_capacity(books.len() + 1);
+    book_start.push(0u64);
+    for count in &counts {
+        book_start.push(book_start.last().expect("one") + count);
+    }
+    let run_count = *book_start.last().expect("one");
+
+    let failed = |error: std::io::Error| VectorStoreError::CommitFailed {
+        reason: format!("{}: {error}", path.display()),
+    };
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, File::create(path).map_err(failed)?);
+    let mut crc = crc32fast::Hasher::new();
+    let mut put = |bytes: &[u8]| {
+        crc.update(bytes);
+        std::io::Write::write_all(&mut out, bytes).map_err(failed)
+    };
+    put(&MAGIC)?;
+    put(&VERSION.to_le_bytes())?;
+    put(&(books.len() as u32).to_le_bytes())?;
+    put(&run_count.to_le_bytes())?;
+    put(&segment.segment_id())?;
+    put(&(layout.nlist() as u32).to_le_bytes())?;
+    put(&segment.header_crc32().to_le_bytes())?;
+    put(&layout.fingerprint().to_le_bytes())?;
+    put(&0u32.to_le_bytes())?;
+    put(&u64::from(segment.slot_count()).to_le_bytes())?;
+    for start in &book_start {
+        put(&start.to_le_bytes())?;
+    }
+    // Batches of about a million runs.
+    let mut first = 0;
+    while first < books.len() {
+        let mut end = first;
+        let mut held = 0u64;
+        while end < books.len() && (end == first || held + counts[end] <= 1 << 20) {
+            held += counts[end];
+            end += 1;
+        }
+        for (book, runs) in (first..end).zip(make(first..end).map_err(corrupted)?) {
+            if runs.len() as u64 != counts[book] {
+                return Err(corrupted(format!(
+                    "book {book}'s runs changed between passes"
+                )));
+            }
+            for run in runs {
+                put(&run.list.to_le_bytes())?;
+                put(&run.offset.to_le_bytes())?;
+                put(&run.count.to_le_bytes())?;
+            }
+        }
+        first = end;
+    }
+    let Places { lists, offsets } = places;
+    drop(offsets);
+    let nlist = layout.nlist();
+    let mut held = vec![0u64; nlist];
+    for pair in lists.as_chunks::<2>().0 {
+        held[usize::from(u16::from_le_bytes(*pair))] += 1;
+    }
+    if let Some(list) = (0..nlist).find(|&list| held[list] != layout.list_len(list) as u64) {
+        return Err(corrupted(format!(
+            "{} slot(s) name list {list}, which holds {}",
+            held[list],
+            layout.list_len(list)
+        )));
+    }
+    put(&lists)?;
+    let crc = crc.finalize();
+    std::io::Write::write_all(&mut out, &crc.to_le_bytes()).map_err(failed)?;
+    std::io::Write::flush(&mut out).map_err(failed)?;
+    Ok(run_count)
+}
+
 #[cfg(test)]
 #[path = "runs_tests.rs"]
 pub(crate) mod tests;

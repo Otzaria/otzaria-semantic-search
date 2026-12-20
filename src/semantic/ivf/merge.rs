@@ -268,6 +268,7 @@ fn write_lists(
                 }
             }
         }
+        fileio::drop_cached(&files[seg], 0, 0);
     }
     if kept != total {
         return Err(refuse(format!("{kept} slot(s) placed of {total}")));

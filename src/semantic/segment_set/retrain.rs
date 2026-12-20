@@ -29,7 +29,7 @@ use crate::cancellation::CancellationToken;
 use crate::errors::{ArtifactError, SemanticSearchError, VectorStoreError};
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::ivf::merge::{write_relisted, DEFAULT_BUDGET};
-use crate::semantic::ivf::runs::{build_runs, Runs};
+use crate::semantic::ivf::runs::{write_runs_bounded, Runs};
 use crate::semantic::ivf::{rotation_path, sidecar_paths};
 use crate::semantic::oxv::format::{IvfBinding, BINDING_ROTATED};
 use crate::semantic::oxv::reader::Segment;
@@ -627,14 +627,12 @@ pub fn install_ivf_retrain_within(
     Ok(report(false, committed.generation, after))
 }
 
-/// The runs table of `segment` against the index at `index`, verified, written to `runs`,
-/// flushed and read back: its header opened, its CRC checked by reading, nothing mapped.
+/// The runs table of `segment` against the index at `index`, made and checked as it is
+/// written to `runs` ([`write_runs_bounded`]), flushed and read back: its header opened, its
+/// CRC checked by reading, nothing mapped.
 fn write_runs(index: &Path, segment: &Segment, runs: &Path) -> Result<(), SemanticSearchError> {
     let layout = IvfLayout::open(index)?;
-    let table = build_runs(&layout, segment)?;
-    table.verify(&layout, segment)?;
-    table.write(runs)?;
-    drop(table);
+    write_runs_bounded(&layout, segment, runs)?;
     // Windows flushes a file only through a handle that may write it.
     fs::OpenOptions::new()
         .write(true)

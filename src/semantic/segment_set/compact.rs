@@ -951,21 +951,26 @@ pub(super) fn sha256_file(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<[u8; 32], SemanticSearchError> {
+    use crate::semantic::ivf::fileio::{drop_cached, ReadBehind};
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = fs::File::open(path).map_err(io_error(format!("reading {}", path.display())))?;
+    let file = fs::File::open(path).map_err(io_error(format!("reading {}", path.display())))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
+    let (mut behind, mut at) = (ReadBehind::new(&file, 0), 0u64);
     loop {
         if cancel.is_cancelled() {
             return Err(SemanticSearchError::Cancelled);
         }
-        let read = file
+        let read = (&file)
             .read(&mut buffer)
             .map_err(io_error(format!("reading {}", path.display())))?;
         if read == 0 {
+            drop_cached(&file, 0, 0);
             return Ok(hasher.finalize().into());
         }
         hasher.update(&buffer[..read]);
+        at += read as u64;
+        behind.read_to(at);
     }
 }
