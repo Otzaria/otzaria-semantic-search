@@ -1,9 +1,10 @@
-# The basics on Linux and Windows for IVF branches: the crate builds with `faiss-ivf`, and
-# its non-residual SQ8 tests (FAISS search, base + delta, filtered searches, compaction
-# carrying codes, vectorless sets), the retrain install (relisting, origins, refusals, a
-# crash at every step), tools/ivf's pytest, and the end-to-end delta and retrain runs
-# through the release tools pass. The full suite runs in
-# ci.yml and, for these branches, on a developer's Mac.
+# The basics for IVF branches: the crate builds with `faiss-ivf` on Linux, Windows, Android
+# and iOS, and its non-residual SQ8 tests (FAISS search, base + delta, filtered searches,
+# compaction carrying codes, vectorless sets) and the retrain install (relisting, origins,
+# refusals, a crash at every step) pass on Linux, Windows, an Android emulator and the iOS
+# simulator; on Linux and Windows tools/ivf's pytest and the end-to-end delta and retrain
+# runs through the release tools pass too. The full suite runs in ci.yml and, for these
+# branches, on a developer's Mac.
 name: IVF smoke
 
 on:
@@ -32,3 +33,31 @@ jobs:
       test-args: "--lib -- non_residual retrain"
       pytest: true
       ivf-cli: true
+
+  # Mobile: the crate cross-built with FAISS, and the same library tests run on an x86-64
+  # Android emulator and in the iOS simulator; the ARM device targets build and link.
+  android-x86_64:
+    uses: ./.github/workflows/faiss-ivf-mobile.yml
+    with:
+      os: ubuntu-latest
+      target: x86_64-linux-android
+      run: android-emulator
+
+  android-arm64:
+    uses: ./.github/workflows/faiss-ivf-mobile.yml
+    with:
+      os: ubuntu-latest
+      target: aarch64-linux-android
+
+  ios-simulator:
+    uses: ./.github/workflows/faiss-ivf-mobile.yml
+    with:
+      os: macos-latest
+      target: aarch64-apple-ios-sim
+      run: ios-simulator
+
+  ios:
+    uses: ./.github/workflows/faiss-ivf-mobile.yml
+    with:
+      os: macos-latest
+      target: aarch64-apple-ios

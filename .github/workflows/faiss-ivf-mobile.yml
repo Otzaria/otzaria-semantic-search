@@ -1,0 +1,130 @@
+# Reusable: FAISS built from tools/faiss/build_faiss.sh's pins for a mobile target, the
+# crate cross-built with `faiss-ivf`, and its library tests run where a runner can run
+# them: an x86-64 Android emulator, or the iOS simulator. The FAISS prefix is cached under
+# ci.yml's key, so either workflow's build serves both.
+name: FAISS IVF mobile
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      # android-emulator, ios-simulator, or none (build and link only).
+      run:
+        type: string
+        default: none
+      # Test-name filters for the run.
+      tests:
+        type: string
+        default: "non_residual retrain"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ inputs.target }}
+    runs-on: ${{ inputs.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+      ANDROID_API: "24"
+      # Not `TARGET`: OpenBLAS's make reads that as a CPU name.
+      RUST_TARGET: ${{ inputs.target }}
+      TESTS: ${{ inputs.tests }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: ${{ inputs.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: faiss-ivf-mobile-${{ inputs.target }}
+
+      - name: Locate the prefix and the toolchain
+        run: |
+          {
+            echo "FAISS_PREFIX=$RUNNER_TEMP/faiss"
+            echo "FAISS_WORK=$RUNNER_TEMP/faiss-work"
+            echo "OTZARIA_FAISS_DIR=$RUNNER_TEMP/faiss"
+          } >> "$GITHUB_ENV"
+          case "$RUST_TARGET" in
+            *-android*)
+              ndk="$ANDROID_NDK_LATEST_HOME"
+              echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+              bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+              clang="${RUST_TARGET/armv7-/armv7a-}$ANDROID_API-clang"
+              upper="$(echo "$RUST_TARGET" | tr 'a-z-' 'A-Z_')"
+              lower="${RUST_TARGET//-/_}"
+              {
+                echo "CARGO_TARGET_${upper}_LINKER=$bin/$clang"
+                echo "CC_${lower}=$bin/$clang"
+                echo "CXX_${lower}=$bin/$clang++"
+                echo "AR_${lower}=$bin/llvm-ar"
+              } >> "$GITHUB_ENV"
+              ;;
+          esac
+
+      - name: Cache the FAISS prefix
+        id: faiss-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/faiss
+          key: faiss-${{ inputs.target }}-${{ hashFiles('tools/faiss/build_faiss.sh') }}
+
+      - name: Build FAISS
+        if: steps.faiss-cache.outputs.cache-hit != 'true'
+        run: tools/faiss/build_faiss.sh --target "$RUST_TARGET" --prefix "$FAISS_PREFIX" --work "$FAISS_WORK"
+
+      - name: Build the crate and its library tests
+        run: |
+          cargo build --features faiss-ivf --target "$RUST_TARGET"
+          cargo test --features faiss-ivf --target "$RUST_TARGET" --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+            > "$RUNNER_TEMP/tests.txt"
+          test -s "$RUNNER_TEMP/tests.txt"
+          echo "LIB_TESTS=$(head -1 "$RUNNER_TEMP/tests.txt")" >> "$GITHUB_ENV"
+
+      - name: Let the emulator use KVM
+        if: inputs.run == 'android-emulator'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run the library tests on an Android emulator
+        if: inputs.run == 'android-emulator'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: |
+            adb push "$LIB_TESTS" /data/local/tmp/lib-tests
+            adb shell "cd /data/local/tmp && chmod 755 lib-tests && TMPDIR=/data/local/tmp ./lib-tests --test-threads 2 $TESTS"
+
+      - name: Run the library tests on the iOS simulator
+        if: inputs.run == 'ios-simulator'
+        run: |
+          device="$(xcrun simctl list devices available -j \
+            | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | test("iPhone"))][0].udid')"
+          test -n "$device" && test "$device" != null
+          xcrun simctl boot "$device"
+          # shellcheck disable=SC2086 # the filters split on purpose
+          SIMCTL_CHILD_TMPDIR="$RUNNER_TEMP" xcrun simctl spawn "$device" "$LIB_TESTS" --test-threads 2 $TESTS
