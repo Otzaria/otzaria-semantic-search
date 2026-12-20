@@ -30,7 +30,6 @@ import hashlib
 import json
 import math
 import os
-import resource
 import struct
 import sys
 import threading
@@ -126,6 +125,10 @@ def default_nlist(slots: int) -> int:
 
 
 def peak_rss_bytes() -> int:
+    try:
+        import resource  # Unix only
+    except ImportError:
+        return 0
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak if sys.platform == "darwin" else peak * 1024
 

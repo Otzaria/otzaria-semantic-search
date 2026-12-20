@@ -14,7 +14,7 @@ on:
       target:
         type: string
         required: true
-      # Arguments after `cargo test --features faiss-ivf --target TARGET`.
+      # Arguments after `cargo test --features faiss-ivf --target RUST_TARGET`.
       test-args:
         type: string
         default: "--lib --tests"
@@ -37,7 +37,8 @@ jobs:
         shell: bash
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
-      TARGET: ${{ inputs.target }}
+      # Not `TARGET`: OpenBLAS's make reads that as a CPU name.
+      RUST_TARGET: ${{ inputs.target }}
       TEST_ARGS: ${{ inputs.test-args }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -71,15 +72,15 @@ jobs:
 
       - name: Build FAISS
         if: steps.faiss-cache.outputs.cache-hit != 'true'
-        run: tools/faiss/build_faiss.sh --target "$TARGET" --prefix "$FAISS_PREFIX" --work "$FAISS_WORK"
+        run: tools/faiss/build_faiss.sh --target "$RUST_TARGET" --prefix "$FAISS_PREFIX" --work "$FAISS_WORK"
 
       - name: Build (faiss-ivf)
-        run: cargo build --features faiss-ivf --target "$TARGET"
+        run: cargo build --features faiss-ivf --target "$RUST_TARGET"
 
       - name: Test (faiss-ivf)
         run: |
           # shellcheck disable=SC2086 # the arguments split on purpose
-          cargo test --features faiss-ivf --target "$TARGET" $TEST_ARGS
+          cargo test --features faiss-ivf --target "$RUST_TARGET" $TEST_ARGS
 
       - name: Set up Python
         if: inputs.pytest
