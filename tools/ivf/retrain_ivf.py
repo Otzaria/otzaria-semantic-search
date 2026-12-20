@@ -278,11 +278,11 @@ def release(args) -> dict:
     if every.min() < 0 or every.max() >= nlist:
         raise BuildError("a slot was assigned to no list")
 
-    old_sizes = np.zeros(nlist, np.int64)
-    for path in args.segments:
-        index_path = path.with_name(path.name.removesuffix(".oxv") + ".ivf.faiss")
-        if index_path.exists():
-            old_sizes += sizes_of(read_index(faiss, index_path))
+    # The lists before, when every segment's index lies beside it.
+    beside = [path.with_name(path.name.removesuffix(".oxv") + ".ivf.faiss") for path in args.segments]
+    old_sizes = None
+    if all(path.exists() for path in beside):
+        old_sizes = sum(sizes_of(read_index(faiss, path)) for path in beside)
     new_sizes = np.bincount(every, minlength=nlist)
 
     centroid_bytes = centroids.astype("<f4").tobytes()
@@ -352,7 +352,7 @@ def release(args) -> dict:
         "segments": entries,
         "training": {"faiss_version": faiss.__version__, "seed": args.seed, "train_points": int(sample_size),
                      "live_slots": int(n_live), "vector_source": sources[0].name},
-        "lists": {"before": list_stats(old_sizes) if old_sizes.any() else None, "after": list_stats(new_sizes)},
+        "lists": {"before": None if old_sizes is None else list_stats(old_sizes), "after": list_stats(new_sizes)},
         "shipped": shipped,
         "timings": {"train_s": round(train_s, 3), "assign_s": round(assign_s, 3),
                     "total_s": round(time.time() - started, 3)},
