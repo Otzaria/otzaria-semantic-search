@@ -71,9 +71,17 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     println!("cargo:rustc-link-search=native={}", lib.display());
+    // On ELF targets the archives go to the final link as they are, not copied into the
+    // rlib: rustc's archive reader fails on GNU-built ones ("The end of the file was
+    // unexpectedly encountered"), which the system linker reads fine.
+    let static_kind = if os == "linux" || os == "android" {
+        "static:-bundle"
+    } else {
+        "static"
+    };
     // The C API first: it is what references the core library.
-    println!("cargo:rustc-link-lib=static=faiss_c");
-    println!("cargo:rustc-link-lib=static=faiss");
+    println!("cargo:rustc-link-lib={static_kind}=faiss_c");
+    println!("cargo:rustc-link-lib={static_kind}=faiss");
 
     // OpenMP: static from the prefix where the script put one, else the platform's own
     // runtime; OTZARIA_FAISS_OPENMP names another (`static=…` or `dylib=…`). MSVC's
@@ -81,7 +89,7 @@ fn main() {
     let openmp = match env::var("OTZARIA_FAISS_OPENMP") {
         Ok(spec) if !spec.is_empty() => Some(spec),
         _ if msvc => None,
-        _ if file("omp").is_file() => Some("static=omp".to_owned()),
+        _ if file("omp").is_file() => Some(format!("{static_kind}=omp")),
         _ if os == "linux" => Some("dylib=gomp".to_owned()),
         _ => Some("dylib=omp".to_owned()),
     };
@@ -95,12 +103,12 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=c++");
         }
         "linux" => {
-            println!("cargo:rustc-link-lib=static=openblas");
+            println!("cargo:rustc-link-lib={static_kind}=openblas");
             println!("cargo:rustc-link-lib=dylib=stdc++");
             println!("cargo:rustc-link-lib=dylib=m");
         }
         "android" => {
-            println!("cargo:rustc-link-lib=static=openblas");
+            println!("cargo:rustc-link-lib={static_kind}=openblas");
             // The NDK's static C++ runtime, which FAISS was compiled against; the
             // linker finds it in the NDK's sysroot.
             println!("cargo:rustc-link-lib=c++_static");
