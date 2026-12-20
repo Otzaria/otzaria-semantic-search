@@ -33,10 +33,10 @@ mock-embedding = []
 # model is an ONNX graph, `*.onnx`; any other model path is refused as an invalid model
 # before a backend is asked (`semantic::model_package::ensure_onnx_model_path`).
 #
-# Nothing is linked: ONNX Runtime is a shared library loaded when the first ONNX model
-# is (see the `ort` declaration below), so this feature adds no build-time download and
-# no native code to the binary. Its crates are declared for desktop targets only; on
-# every other target the feature is on with no backend behind it.
+# On desktop and Android nothing is linked: ONNX Runtime is a shared library loaded when
+# the first ONNX model is (see the `ort` declarations below), so this feature adds no
+# build-time download and no native code to the binary. On iOS it is linked statically.
+# On every other target the feature is on with no backend behind it.
 onnx-backend = ["dep:ort", "dep:tokenizers", "dep:libloading"]
 
 [[example]]
@@ -45,6 +45,10 @@ required-features = ["onnx-backend"]
 
 [[example]]
 name = "audit_plan_tokens"
+required-features = ["onnx-backend"]
+
+[[example]]
+name = "onnx_device_smoke"
 required-features = ["onnx-backend"]
 
 [[bench]]
@@ -111,18 +115,30 @@ crc32fast = "1.5"
 # rc.15 raises the desktop ONNX build-time MSRV from 1.88 to 1.92; CI checks it
 # separately. Do not impose that optional dependency floor on non-ONNX/mobile builds.
 #
-# Declared for desktop targets only — macOS, Linux (glibc) and Windows (MSVC), each on
-# aarch64 and x86_64 — the platforms Microsoft publishes that runtime for. iOS and
-# Android have no runtime to load in v1: an iOS app cannot load code it did not ship
-# signed, and shipping a runtime on either is future work. Elsewhere the feature is on
-# with no backend behind it and an ONNX model gets `BackendUnavailable`.
-# `semantic/mod.rs`, `semantic::backend` and
-# `tests/onnx_backend.rs` carry the same condition, and a test in the last holds all
-# the spellings together.
-[target.'cfg(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "windows", target_env = "msvc", any(target_arch = "aarch64", target_arch = "x86_64"))))'.dependencies.ort]
+# Declared, loaded, for the platforms Microsoft publishes that runtime for: macOS, Linux
+# (glibc) and Windows (MSVC), each on aarch64 and x86_64, and Android on its four ABIs —
+# the `onnxruntime-android` AAR's `libonnxruntime.so`, which the application ships in its
+# APK. iOS is the declaration after this one. Elsewhere the feature is on with no backend
+# behind it and an ONNX model gets `BackendUnavailable`. `semantic/mod.rs`,
+# `semantic::backend` and `tests/onnx_backend.rs` carry the union of the two conditions
+# (the `tokenizers` one), and a test in the last holds all the spellings together.
+[target.'cfg(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "windows", target_env = "msvc", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "android", any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64", target_arch = "x86"))))'.dependencies.ort]
 version = "=2.0.0-rc.15"
 default-features = false
 features = ["std", "load-dynamic", "api-17"]
+optional = true
+
+# iOS, device and arm64 simulator: linked, not loaded. An iOS application runs no code it
+# did not ship signed, and Microsoft's iOS package (`onnxruntime-c`, the same
+# `onnxruntime.xcframework` its NuGet package carries) is a static framework, so `ort-sys`
+# links it from `ORT_IOS_XCFWK_PATH` (its `ios-arm64` or `ios-arm64_x86_64-simulator`
+# slice) together with libc++, Foundation and CoreML. A build without that variable has
+# nothing to link and fails at the final link, not at `cargo check`. The framework's floor
+# is iOS 15.1. `x86_64-apple-ios` is left out: `ort-sys` maps no slice for it.
+[target.'cfg(all(target_os = "ios", target_arch = "aarch64"))'.dependencies.ort]
+version = "=2.0.0-rc.15"
+default-features = false
+features = ["std", "api-17"]
 optional = true
 
 # Pinned exactly for the reason `ort` is, with the tokenizer's own twist: token ids are
@@ -137,8 +153,9 @@ optional = true
 # plain character classes, which both engines read the same way, and measured so: 57,348
 # inputs from the library, niqqud, cantillation and all, gave ids identical to the
 # Python package (onig). Changing the engine means re-running that comparison; see
-# `docs/ONNX_BACKEND.md`. The same targets as `ort`, since nothing else uses it.
-[target.'cfg(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "windows", target_env = "msvc", any(target_arch = "aarch64", target_arch = "x86_64"))))'.dependencies.tokenizers]
+# `docs/ONNX_BACKEND.md`. Pure Rust, so it builds for every target `ort` is declared
+# for, loaded or linked; nothing else uses it.
+[target.'cfg(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "windows", target_env = "msvc", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "android", any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64", target_arch = "x86")), all(target_os = "ios", target_arch = "aarch64")))'.dependencies.tokenizers]
 version = "=0.23.2"
 default-features = false
 features = ["fancy-regex"]
@@ -150,8 +167,8 @@ optional = true
 # opens the same file again, bumping a reference count. This also reads the runtime
 # version for the load log. The handle is kept for the life of the process. See
 # `onnx_backend::ensure_runtime`. Unpinned: it decides no vector, and a range lets cargo
-# unify it with `ort`'s own.
-[target.'cfg(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "windows", target_env = "msvc", any(target_arch = "aarch64", target_arch = "x86_64"))))'.dependencies.libloading]
+# unify it with `ort`'s own. Loaded targets only: iOS links the runtime.
+[target.'cfg(any(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "windows", target_env = "msvc", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "android", any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64", target_arch = "x86"))))'.dependencies.libloading]
 version = "0.9"
 optional = true
 

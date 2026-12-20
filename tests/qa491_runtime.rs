@@ -14,7 +14,17 @@
             target_os = "windows",
             target_env = "msvc",
             any(target_arch = "aarch64", target_arch = "x86_64")
-        )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "x86"
+            )
+        ),
+        all(target_os = "ios", target_arch = "aarch64")
     )
 ))]
 

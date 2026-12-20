@@ -281,13 +281,13 @@ load, because pooling in Rust is not implemented in v1.
 
 ---
 
-## 2. Building: nothing is linked
+## 2. Building: nothing is linked (except on iOS)
 
 | crate | requirement | features | why |
 |---|---|---|---|
-| `ort` | `=2.0.0-rc.15` | `std`, `load-dynamic`, `api-17` | owned environment; C API 17; runtime loaded at run time, never linked |
+| `ort` | `=2.0.0-rc.15` | `std`, `load-dynamic`, `api-17`; on iOS `std`, `api-17` | owned environment; C API 17; runtime loaded at run time — linked statically on iOS (§2.1) |
 | `tokenizers` | `=0.23.2` | `fancy-regex` (no defaults) | no C (`onig`) or C++ (`esaxx`) in the build |
-| `libloading` | `0.9` | — | reads the runtime's version, checks it before `ort` does (§3) |
+| `libloading` | `0.9` | — | reads the runtime's version, checks it before `ort` does (§3); not on iOS |
 
 Both pins are exact, with the reasons in `Cargo.toml`: `ort`'s API still moves between
 release candidates (rc.10 made `Session::run` take `&mut self`), and both crates decide
@@ -313,15 +313,16 @@ Cloudflare 403 through the tunnel). Loaded at run time, a missing or unusable ru
 `OnnxRuntimeUnavailable` for semantic search and nothing else, and the plugin's builds need
 neither network nor minimum-OS changes.
 
-**Targets.** The crates are declared for desktop targets only — the platforms Microsoft
-publishes a runtime for. Everywhere else the feature is on with no backend behind it and
-an ONNX model gets `BackendUnavailable` — with a reason that says this target has no ONNX
-backend in this version (desktop only), rather than asking for the feature, which the
-plugin's `semantic` set enables on phones too. The
-condition is spelled in `Cargo.toml` (three declarations), `semantic/mod.rs`, the
-constructor pair in `semantic::backend` and `tests/onnx_backend.rs`;
-`the_target_condition_is_spelled_identically_everywhere` fails if any of the seven drifts
-(verified by mutation).
+**Targets.** The crates are declared where Microsoft publishes a runtime: macOS, Linux
+(glibc) and Windows (MSVC) on aarch64 and x86_64, Android on its four ABIs (loaded, like
+desktop) and iOS on arm64, device and simulator (linked, §2.1). Everywhere else — e.g.
+`x86_64-apple-ios`, for which `ort-sys` maps no framework slice — the feature is on with
+no backend behind it and an ONNX model gets `BackendUnavailable`, with a reason that says
+this target has no ONNX backend. The condition is spelled in `Cargo.toml` (`tokenizers`
+under the union, `ort` twice — loaded and linked — and `libloading` with the loaded one),
+`semantic/mod.rs`, the constructor pair in `semantic::backend` and
+`tests/onnx_backend.rs`; `the_target_condition_is_spelled_identically_everywhere` fails if
+any drifts.
 
 Every target in the plugin's precompiled-binaries matrix, `cargo check --lib --features
 onnx-backend` on this Mac:
@@ -330,14 +331,54 @@ onnx-backend` on this Mac:
 |---|---|---|---|
 | `aarch64-apple-darwin` | yes | yes | host: clippy, tests |
 | `x86_64-apple-darwin` | yes | yes | installed std |
-| `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios` | no | — | `-Zbuild-std` |
-| `armv7-linux-androideabi`, `aarch64-linux-android`, `i686-linux-android`, `x86_64-linux-android` | no | — | installed std |
+| `aarch64-apple-ios`, `aarch64-apple-ios-sim` | yes, `ort` linked | yes | clippy; the smoke binary linked against Microsoft's xcframework (§2.1) |
+| `x86_64-apple-ios` | no | — | clippy |
+| `armv7-linux-androideabi`, `aarch64-linux-android`, `i686-linux-android`, `x86_64-linux-android` | yes | yes | clippy; arm64 run on an emulator (§2.1); `mobile-embedding.yml` runs x86_64 |
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | yes | yes | `-Zbuild-std`; the Linux x64 test code and clippy too |
 | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | yes | yes | `-Zbuild-std`; the Windows x64 test code and clippy too |
 
 `-Zbuild-std` ran under `RUSTC_BOOTSTRAP=1` against the installed `rust-src`, for that
 command only, since those targets' standard libraries are not installed here. Checking
 compiles; it does not link, and nothing here ran on Linux or Windows.
+
+
+### 2.1 Android and iOS
+
+**Android** loads Microsoft's `libonnxruntime.so` from the `onnxruntime-android` AAR
+(Maven Central, 1.28.0: minSdk 24; arm64-v8a 28.6 MB, armeabi-v7a 20.4 MB, x86_64 34.6 MB,
+x86 34.6 MB uncompressed, 10.6 / 9.6 / 12.5 / 12.6 MB deflated; libc++ linked in). The
+application ships it in its APK (`lib/<abi>/`, e.g. through the AAR as a Gradle
+dependency); the backend's third place there is that library by soname, found by the
+dynamic linker, not a file beside the model: Google Play allows no native code from
+outside the APK (§3).
+
+**iOS** links Microsoft's static `onnxruntime.xcframework` — the `onnxruntime-c` pod's
+(`static_framework: true`, iOS 15.1), taken from the `Microsoft.ML.OnnxRuntime` NuGet
+package because the pod's own download host failed TLS from the build network.
+`ort-sys` links it from `ORT_IOS_XCFWK_PATH` with libc++, Foundation and CoreML; the
+preflight then reads the linked `OrtGetApiBase` directly. A path passed or named is
+logged and ignored. Linking it raises the binary's floor to iOS 15.1, and the arm64 smoke
+binary grows to 26.3 MB stripped (the library alone is a 44.7 MB archive before dead
+stripping).
+
+**Measured** (`examples/onnx_device_smoke.rs`, int8 graph, one session, p50; the M4 was
+shared with another build, load average 6–8):
+
+| | 6 tokens | 12 | 19 | 32 | 67 | 131 | 256 | load | peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Apple M4, macOS, 1 thread | 1.14 ms | 1.64 | 2.68 | 3.83 | 7.84 | 15.2 | 31.5 | 155 ms | 207 MiB |
+| Android 15 emulator (arm64, 2 vCPU on the M4, 2 GB), 1 thread | 1.62 | 2.36 | 4.12 | 5.89 | 13.1 | 26.7 | 56.6 | 351 ms | 182 MiB |
+| the same, 2 threads | 2.05 | 3.00 | 4.27 | 5.42 | 10.4 | 17.4 | 35.0 | 219 ms | 183 MiB |
+
+The emulator runs on M4 cores and so says nothing about a weak phone's speed; it proves
+the path and the numerics. **Numerics:** on the emulator the official Android build
+computes vectors **bit-identical** to the M4 with KleidiAI off (§0.1, all 8 inputs, cosine
+1.0000000, max |Δ| 0) — the exact int8 arithmetic x86 computes — and so 0.99939–0.99988
+from the M4's KleidiAI vectors, the order at which any two CPU families part. ORT 1.28
+overrides `DynamicQuantizeMatMul` with KleidiAI only where the CPU reports SME
+(`platform.cpp:707`), which only the newest Armv9.2+ Android CPUs do; an iPhone whose CPU
+reports SME should match the M4. Not yet measured on a physical phone.
+
 
 ---
 
@@ -351,7 +392,9 @@ compiles; it does not link, and nothing here ran on Linux or Windows.
 2. `OTZARIA_ONNX_RUNTIME`, the path to the shared library: development, the tests, the
    build machine.
 3. The platform's file name in the model package, beside the graph:
-   `libonnxruntime.dylib`, `libonnxruntime.so`, `onnxruntime.dll`.
+   `libonnxruntime.dylib`, `libonnxruntime.so`, `onnxruntime.dll`. On Android instead the
+   application's own `libonnxruntime.so`, by soname (§2.1). iOS has no places: its runtime
+   is linked.
 
 The first place that is *set* decides, and a later one is never tried in its place: a path
 passed or a variable set that names nothing, or is empty, is refused rather than skipped,
@@ -832,6 +875,6 @@ references' ids for both and vectors for the first.
   (`otzaria_search_engine`) is what runs it on all three.
 - **Keep the runtime preflight** (§3): rc.15 fixes the old failed-load `OnceLock` bug, but
   a version string still does not prove that `GetApi(17)` returns a usable table.
-- **Mobile.** No runtime ships for iOS or Android in v1; the gating keeps both building.
-  Shipping one is future work (iOS cannot load code the app did not ship signed).
+- **Mobile.** Android and iOS have the backend (§2.1); not yet measured on a physical
+  phone, where speed on an in-order core (Cortex-A53/A55) is the open question.
 - **Rust-side pooling** for token-level graphs is out of scope for v1 and refused.

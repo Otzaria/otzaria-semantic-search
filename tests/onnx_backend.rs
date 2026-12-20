@@ -13,7 +13,8 @@
 //! named by `OTZARIA_ONNX_RUNTIME`. Without one they skip loudly, as the model-gated
 //! tests do; the refusals that happen before a runtime is touched run regardless.
 
-/// Where the target condition lives. All seven must be the same expression: `mod.rs` and
+/// Where the target condition lives. All seven must be the same expression — in
+/// `Cargo.toml` the union of the two `ort` declarations, loaded and linked: `mod.rs` and
 /// the constructor pair name the module that exists only where `Cargo.toml` declares its
 /// crates, and a mismatch is a build break on exactly the targets nobody compiles
 /// locally — or a backend compiled where its crates are absent.
@@ -30,28 +31,44 @@ fn the_target_condition_is_spelled_identically_everywhere() {
         squeezed.replace(",)", ")")
     }
 
-    fn manifest_condition(dependency: &str) -> String {
+    fn manifest_conditions(dependency: &str) -> Vec<String> {
         let suffix = format!(")'.dependencies.{dependency}]");
-        let line = MANIFEST
+        let found: Vec<String> = MANIFEST
             .lines()
-            .find(|line| line.starts_with("[target.'cfg(") && line.ends_with(&suffix))
-            .unwrap_or_else(|| {
-                panic!("Cargo.toml no longer declares `{dependency}` under a target cfg")
-            });
-        normalized(&line["[target.'cfg(".len()..line.len() - suffix.len()])
+            .filter(|line| line.starts_with("[target.'cfg(") && line.ends_with(&suffix))
+            .map(|line| normalized(&line["[target.'cfg(".len()..line.len() - suffix.len()]))
+            .collect();
+        assert!(
+            !found.is_empty(),
+            "Cargo.toml no longer declares `{dependency}` under a target cfg"
+        );
+        found
     }
 
-    let condition = manifest_condition("ort");
-    for dependency in ["tokenizers", "libloading"] {
-        assert_eq!(
-            manifest_condition(dependency),
-            condition,
-            "`ort` and `{dependency}` are declared for different targets in Cargo.toml"
-        );
-    }
+    // `ort` twice: loaded (desktop, Android) and linked (iOS). `libloading` goes with the
+    // loaded one, and `tokenizers` — the condition everything else repeats — is the union.
+    let ort = manifest_conditions("ort");
+    assert_eq!(ort.len(), 2, "`ort` is expected loaded and linked: {ort:?}");
+    let (loaded, linked) = if ort[0].starts_with("any(") {
+        (&ort[0], &ort[1])
+    } else {
+        (&ort[1], &ort[0])
+    };
     assert!(
-        condition.starts_with("any("),
-        "the condition is expected to be a list of platforms: {condition}"
+        loaded.starts_with("any(") && !linked.starts_with("any("),
+        "the loaded condition is expected to be a list of platforms, the linked one a \
+         single platform: {ort:?}"
+    );
+    assert_eq!(
+        manifest_conditions("libloading"),
+        std::slice::from_ref(loaded),
+        "`libloading` is declared for other targets than the loaded `ort`"
+    );
+    let condition = manifest_conditions("tokenizers").remove(0);
+    assert_eq!(
+        condition,
+        format!("{},{linked})", &loaded[..loaded.len() - 1]),
+        "`tokenizers` is expected under the loaded targets followed by the linked one"
     );
 
     let feature = r#"feature="onnx-backend""#;
@@ -101,7 +118,17 @@ fn the_target_condition_is_spelled_identically_everywhere() {
             target_os = "windows",
             target_env = "msvc",
             any(target_arch = "aarch64", target_arch = "x86_64")
-        )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "x86"
+            )
+        ),
+        all(target_os = "ios", target_arch = "aarch64")
     )
 ))]
 mod with_the_backend {

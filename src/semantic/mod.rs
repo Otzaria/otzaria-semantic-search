@@ -43,7 +43,8 @@ pub mod oxv;
 // module's own — turning every correct link in `onnx_backend` into an unresolved
 // one under `RUSTDOCFLAGS="-D warnings"`.
 //
-// The target half is the desktop set a loadable ONNX Runtime exists for, and mirrors
+// The target half is the set Microsoft publishes ONNX Runtime for (iOS linked, the rest
+// loaded), and mirrors
 // the dependency declarations in `Cargo.toml`; `tests/onnx_backend.rs` fails if the
 // spellings drift apart.
 mod daas_clean;
@@ -63,7 +64,17 @@ mod daas_clean;
             target_os = "windows",
             target_env = "msvc",
             any(target_arch = "aarch64", target_arch = "x86_64")
-        )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "x86"
+            )
+        ),
+        all(target_os = "ios", target_arch = "aarch64")
     )
 ))]
 pub mod onnx_backend;

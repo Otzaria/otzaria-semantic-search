@@ -408,16 +408,17 @@ pub fn select_backend_for(
 ///
 /// It names `onnx-backend`, unless that feature is on (`onnx_feature_enabled`, the
 /// caller's `cfg!`). Then no row answered because this target has no ONNX backend at all
-/// — its crates are declared for desktop targets only — and telling the reader to enable
+/// — its crates are declared only where Microsoft publishes a runtime — and telling the
+/// reader to enable
 /// a feature that is already on would send them round a loop: the plugin's production
 /// feature set enables it on phones too.
 fn no_backend_reason(onnx_feature_enabled: bool, model_path: &std::path::Path) -> String {
     if onnx_feature_enabled {
         return format!(
             "this target has no ONNX backend in this version: `onnx-backend` is enabled, \
-             but ONNX Runtime is loaded on desktop targets only (macOS, Linux with glibc, \
-             Windows with MSVC; aarch64 and x86_64); model file {} validated but cannot be \
-             executed here",
+             but ONNX Runtime exists only for macOS, Linux with glibc and Windows with MSVC \
+             (aarch64 and x86_64), Android, and iOS on arm64; model file {} validated but \
+             cannot be executed here",
             model_path.display()
         );
     }
@@ -462,7 +463,17 @@ fn no_backend_reason(onnx_feature_enabled: bool, model_path: &std::path::Path) -
             target_os = "windows",
             target_env = "msvc",
             any(target_arch = "aarch64", target_arch = "x86_64")
-        )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "x86"
+            )
+        ),
+        all(target_os = "ios", target_arch = "aarch64")
     ),
     not(test)
 ))]
@@ -503,7 +514,17 @@ fn onnx_backend(config: &EmbeddingConfig, deployment: &EmbeddingDeployment) -> C
             target_os = "windows",
             target_env = "msvc",
             any(target_arch = "aarch64", target_arch = "x86_64")
-        )
+        ),
+        all(
+            target_os = "android",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "x86_64",
+                target_arch = "x86"
+            )
+        ),
+        all(target_os = "ios", target_arch = "aarch64")
     ),
     not(test)
 )))]
@@ -812,7 +833,7 @@ mod tests {
     }
 
     /// What a build with no backend says: it names the feature when it is off; when it is
-    /// on — which outside the desktop gate means a target with no ONNX backend, a phone —
+    /// on — which outside the target gate means a target with no ONNX backend —
     /// it says that, rather than asking for a feature already on. Built directly, because
     /// no target this suite runs on reaches that arm.
     #[test]
@@ -827,7 +848,7 @@ mod tests {
         let target = no_backend_reason(true, onnx);
         assert!(
             target.contains("this target has no ONNX backend in this version")
-                && target.contains("desktop")
+                && target.contains("Android")
                 && target.contains("models/model.onnx"),
             "{target}"
         );

@@ -59,6 +59,21 @@ class RuntimeFetchTests(unittest.TestCase):
             self.assertEqual(fetch.main(["--version", "99", "--platform", "windows-x64", "--out", str(self.out)]), 1)
         self.assertFalse(env.exists())
 
+    def test_xcframework_is_unpacked_whole_and_exported_for_ort_sys(self):
+        inner = self.root / "inner.zip"
+        with zipfile.ZipFile(inner, "w") as archive:
+            archive.writestr("onnxruntime.xcframework/Info.plist", b"plist")
+            archive.writestr("onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime", b"static")
+        nupkg = self.root / "official.nupkg"
+        with zipfile.ZipFile(nupkg, "w") as archive:
+            archive.writestr("runtimes/ios/native/onnxruntime.xcframework.zip", inner.read_bytes())
+        self.bundle = nupkg
+        self.pins = {"1.28.0/ios": dict(url="https://example.invalid/pinned.nupkg", sha256=hashlib.sha256(nupkg.read_bytes()).hexdigest(), member="runtimes/ios/native/onnxruntime.xcframework.zip")}
+        framework = fetch.fetch_runtime("1.28.0", "ios", self.out, pins=self.pins, downloader=self.download)
+        self.assertEqual(framework.name, "onnxruntime.xcframework")
+        self.assertEqual((framework / "ios-arm64/onnxruntime.framework/onnxruntime").read_bytes(), b"static")
+        self.assertFalse((self.out / "onnxruntime.xcframework.zip").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 //! Real ONNX inference through ONNX Runtime: the `onnxruntime-sentence-v1` backend.
 //!
-//! Behind the non-default `onnx-backend` feature, on the desktop targets its crates are
+//! Behind the non-default `onnx-backend` feature, on the targets its crates are
 //! declared for (`Cargo.toml` says which and why); anywhere else an ONNX model gets
 //! [`EmbeddingError::BackendUnavailable`]. Where the backend is compiled in but the ONNX
 //! Runtime library cannot be loaded, the error is
@@ -25,6 +25,9 @@
 //! path to the ids, so what the goldens compare is what the graph consumes.
 //!
 //! # ONNX Runtime is loaded, not linked
+//!
+//! Except on iOS, which links Microsoft's static framework and has no places to look.
+//! On Android the third place is the application's own `libonnxruntime.so`, by soname.
 //!
 //! The runtime is a shared library found at load time — the path the application passes
 //! ([`EmbeddingDeployment::onnx_runtime`](crate::semantic::embedding::EmbeddingDeployment::onnx_runtime)),
@@ -86,6 +89,7 @@
 use crate::errors::EmbeddingError;
 use crate::semantic::backend::{max_tokens_past_any_encoder, EmbeddingBackend, Pooling};
 use crate::semantic::embedding::EmbeddingConfig;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::semantic::model_package::onnx_package_root;
 
 use ort::environment::Environment;
@@ -128,10 +132,12 @@ const RUNTIME_ENV: &str = "OTZARIA_ONNX_RUNTIME";
 const CONFIGURED_SETTING: &str = "EmbeddingDeployment::onnx_runtime";
 
 /// The runtime's file name on this platform, as Microsoft's releases spell it — what is
-/// looked for beside the graph when neither the application nor [`RUNTIME_ENV`] names one.
+/// looked for beside the graph when neither the application nor [`RUNTIME_ENV`] names one,
+/// and on Android the soname the dynamic linker finds among the application's own native
+/// libraries. iOS links the runtime and has none.
 #[cfg(target_os = "macos")]
 const RUNTIME_FILE_NAME: &str = "libonnxruntime.dylib";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const RUNTIME_FILE_NAME: &str = "libonnxruntime.so";
 #[cfg(target_os = "windows")]
 const RUNTIME_FILE_NAME: &str = "onnxruntime.dll";
@@ -253,11 +259,23 @@ fn available_parallelism() -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimeSource {
     /// The application passed it: [`CONFIGURED_SETTING`].
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     Configured,
     /// [`RUNTIME_ENV`] named it.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     Environment,
     /// [`RUNTIME_FILE_NAME`] in the model package, beside the graph.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     BesideGraph,
+    /// Android: [`RUNTIME_FILE_NAME`] by soname, which the dynamic linker resolves among
+    /// the application's own native libraries — the APK's `lib/<abi>/`, where the
+    /// `onnxruntime-android` AAR puts it. Code is not loaded from the model's folder there:
+    /// Google Play allows no native code from outside the APK.
+    #[cfg(target_os = "android")]
+    Bundled,
+    /// iOS: linked into the application, the only runtime it can have.
+    #[cfg(target_os = "ios")]
+    Linked,
 }
 
 /// A runtime library, and the place it came from. Every refusal of a library names both,
@@ -276,7 +294,12 @@ impl std::fmt::Display for RuntimeLocation {
         match self.source {
             RuntimeSource::Configured => write!(f, "{path} (passed by the application)"),
             RuntimeSource::Environment => write!(f, "{path} (named by {RUNTIME_ENV})"),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             RuntimeSource::BesideGraph => write!(f, "{path} (beside the model)"),
+            #[cfg(target_os = "android")]
+            RuntimeSource::Bundled => write!(f, "{path} (the application's own native library)"),
+            #[cfg(target_os = "ios")]
+            RuntimeSource::Linked => f.write_str("ONNX Runtime linked into the application"),
         }
     }
 }
@@ -295,6 +318,7 @@ struct LoadedRuntime {
     environment: Option<Environment>,
     /// The backend's own handle from `open_runtime_library`. Kept, never dropped, so the
     /// library's reference count never falls to zero under `ort`, which holds another.
+    #[cfg(not(target_os = "ios"))]
     _library: libloading::Library,
 }
 
@@ -319,13 +343,31 @@ static RUNTIME: Mutex<Option<LoadedRuntime>> = Mutex::new(None);
 /// Taken as arguments rather than read here so the rule is testable without mutating the
 /// process environment. Returns the canonical path and the place it came from, which every
 /// later refusal of the library names too.
+///
+/// On Android the third place is the application's own [`RuntimeSource::Bundled`] library
+/// instead, which only the dynamic linker can locate, so it is not canonicalized.
+#[cfg(not(target_os = "ios"))]
 fn resolve_runtime_path(
     configured: Option<&Path>,
     env_value: Option<std::ffi::OsString>,
     graph: &Path,
 ) -> Result<RuntimeLocation, EmbeddingError> {
     let unavailable = |reason: String| EmbeddingError::OnnxRuntimeUnavailable { reason };
+    #[cfg(not(target_os = "android"))]
     let beside = onnx_package_root(graph).join(RUNTIME_FILE_NAME);
+    // The third place, as each refusal names it.
+    #[cfg(not(target_os = "android"))]
+    let (then, unset, folder, file) = (
+        "beside the model".to_owned(),
+        format!("the one beside the model at {}", beside.display()),
+        "the model's folder",
+        "the file beside the model",
+    );
+    #[cfg(target_os = "android")]
+    let (then, unset, folder, file) = {
+        let bundled = format!("the application's own {RUNTIME_FILE_NAME}");
+        (bundled.clone(), bundled.clone(), bundled.clone(), bundled)
+    };
 
     if let Some(requested) = configured {
         if requested.as_os_str().is_empty() {
@@ -333,14 +375,14 @@ fn resolve_runtime_path(
                 "the application passed an empty path as the ONNX Runtime library \
                  ({CONFIGURED_SETTING}), the first place looked; it must name the shared \
                  library ({RUNTIME_FILE_NAME}), or be None to look at {RUNTIME_ENV} and then \
-                 beside the model"
+                 {then}"
             )));
         }
         let path = requested.canonicalize().map_err(|e| {
             unavailable(format!(
                 "the application passed {} as the ONNX Runtime library ({CONFIGURED_SETTING}), \
                  which cannot be opened: {e}. It is the first place looked and, once passed, the \
-                 only one: neither {RUNTIME_ENV} nor the model's folder is tried in its place",
+                 only one: neither {RUNTIME_ENV} nor {folder} is tried in its place",
                 requested.display()
             ))
         })?;
@@ -364,8 +406,7 @@ fn resolve_runtime_path(
             return Err(unavailable(format!(
                 "the application passed no ONNX Runtime library ({CONFIGURED_SETTING}), and \
                  {RUNTIME_ENV}, the next place looked, is set but empty; it must name the shared \
-                 library ({RUNTIME_FILE_NAME}), or be unset to use the one beside the model at {}",
-                beside.display()
+                 library ({RUNTIME_FILE_NAME}), or be unset to use {unset}"
             )));
         }
         let requested = PathBuf::from(&raw);
@@ -373,8 +414,8 @@ fn resolve_runtime_path(
             unavailable(format!(
                 "the application passed no ONNX Runtime library ({CONFIGURED_SETTING}), and \
                  {RUNTIME_ENV}, the next place looked, is set to {}, which cannot be opened: {e}. \
-                 Once set, the variable is the only place looked: the file beside the model is \
-                 not tried in its place",
+                 Once set, the variable is the only place looked: {file} is not tried in its \
+                 place",
                 requested.display()
             ))
         })?;
@@ -384,6 +425,15 @@ fn resolve_runtime_path(
         });
     }
 
+    #[cfg(target_os = "android")]
+    {
+        let _ = graph;
+        Ok(RuntimeLocation {
+            path: PathBuf::from(RUNTIME_FILE_NAME),
+            source: RuntimeSource::Bundled,
+        })
+    }
+    #[cfg(not(target_os = "android"))]
     let path = beside.canonicalize().map_err(|e| {
         unavailable(format!(
             "no ONNX Runtime shared library to load for {}. Looked, in order, at (1) the path \
@@ -394,9 +444,33 @@ fn resolve_runtime_path(
             beside.display()
         ))
     })?;
+    #[cfg(not(target_os = "android"))]
     Ok(RuntimeLocation {
         path,
         source: RuntimeSource::BesideGraph,
+    })
+}
+
+/// iOS: the runtime is linked, so no place can choose another. A path passed or named is
+/// logged and otherwise ignored rather than refused: there is nothing it could mean.
+#[cfg(target_os = "ios")]
+fn resolve_runtime_path(
+    configured: Option<&Path>,
+    env_value: Option<std::ffi::OsString>,
+    _graph: &Path,
+) -> Result<RuntimeLocation, EmbeddingError> {
+    let named = configured
+        .map(|path| format!("{} ({CONFIGURED_SETTING})", path.display()))
+        .or_else(|| env_value.map(|v| format!("{} ({RUNTIME_ENV})", Path::new(&v).display())));
+    if let Some(named) = named {
+        log::warn!(
+            "Embedding backend '{}': {named} is ignored; this build links ONNX Runtime",
+            OnnxBackend::ID
+        );
+    }
+    Ok(RuntimeLocation {
+        path: PathBuf::new(),
+        source: RuntimeSource::Linked,
     })
 }
 
@@ -437,6 +511,31 @@ fn ensure_runtime(runtime: &RuntimeLocation) -> Result<(Environment, String), Em
         None => {}
     }
 
+    #[cfg(target_os = "ios")]
+    if slot.is_none() {
+        // SAFETY: the linked runtime's entry point, as `ort` itself calls it; the table
+        // and strings it returns are static.
+        let base = unsafe { ort::sys::OrtGetApiBase() };
+        if base.is_null() {
+            return Err(unavailable(format!(
+                "{runtime}: OrtGetApiBase returned nothing"
+            )));
+        }
+        // SAFETY: static for the life of the process.
+        let (version, requested_api) = unsafe { inspect_runtime_api(&*base, runtime) }?;
+        if !std::ptr::eq(requested_api, ort::api()) {
+            return Err(unavailable(format!(
+                "{runtime}: `ort` selected a different C API table"
+            )));
+        }
+        *slot = Some(LoadedRuntime {
+            location: runtime.clone(),
+            description: version,
+            environment: None,
+        });
+    }
+
+    #[cfg(not(target_os = "ios"))]
     if slot.is_none() {
         // Nothing of `ort`'s is touched if this fails.
         let (library, version, requested_api) = open_runtime_library(runtime)?;
@@ -494,6 +593,7 @@ fn ensure_runtime(runtime: &RuntimeLocation) -> Result<(Environment, String), Em
 /// so that `init_from` is never handed a library it refuses (see `ensure_runtime`).
 /// Returns the handle, to be kept, and the runtime's version string
 /// (`OrtGetApiBase()->GetVersionString()`), which `ort` reads but does not expose.
+#[cfg(not(target_os = "ios"))]
 fn open_runtime_library(
     runtime: &RuntimeLocation,
 ) -> Result<(libloading::Library, String, *const ort::sys::OrtApi), EmbeddingError> {
@@ -1880,6 +1980,12 @@ mod tests {
     /// Whether a runtime library is configured, saying so loudly when it is not. The
     /// tests that run a graph skip without one rather than fail, as the model-gated
     /// tests do: nothing is linked, so a machine without the library cannot run them.
+    #[cfg(target_os = "ios")]
+    fn runtime_configured() -> bool {
+        true
+    }
+
+    #[cfg(not(target_os = "ios"))]
     fn runtime_configured() -> bool {
         match std::env::var_os(RUNTIME_ENV) {
             Some(path) if !path.is_empty() => true,
@@ -2563,6 +2669,7 @@ mod tests {
 
     /// A file at `path`, directories made, standing in for a runtime library where only the
     /// lookup is under test. Returns its canonical path.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn touch(path: &Path) -> PathBuf {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"not really a runtime").unwrap();
@@ -2657,6 +2764,7 @@ mod tests {
 
     /// First hit wins: the application's path, then the variable, then the file beside the
     /// graph — each only when every place before it is unset.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn the_runtime_comes_from_the_application_then_the_variable_then_beside_the_graph() {
         let dir = TempDir::new("runtime_path");
@@ -2694,6 +2802,7 @@ mod tests {
     /// A place that is set decides even when it names nothing: refused, naming what it held,
     /// and never skipped in favour of a later place — although here both later places would
     /// resolve.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn a_place_that_is_set_but_names_nothing_is_refused_not_skipped() {
         let dir = TempDir::new("runtime_set_but_wrong");
@@ -2763,6 +2872,7 @@ mod tests {
     /// With nothing set and nothing beside the graph, the refusal goes through the three
     /// places in the order they are looked at: what a support message needs to say which
     /// one to fix.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn nothing_found_is_reported_place_by_place_in_lookup_order() {
         let dir = TempDir::new("no_runtime_anywhere");
@@ -2784,8 +2894,47 @@ mod tests {
         );
     }
 
+    /// Android: with nothing passed or named, the soname, left for the dynamic linker to
+    /// find among the application's native libraries rather than looked for on disk.
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_falls_back_to_the_applications_own_runtime_by_soname() {
+        let graph = Path::new("/nonexistent/model.onnx");
+        assert_eq!(
+            resolve_runtime_path(None, None, graph).unwrap(),
+            located(PathBuf::from("libonnxruntime.so"), RuntimeSource::Bundled)
+        );
+        match resolve_runtime_path(None, Some("".into()), graph) {
+            Err(EmbeddingError::OnnxRuntimeUnavailable { reason }) => {
+                assert!(
+                    reason.contains("the application's own libonnxruntime.so"),
+                    "{reason}"
+                )
+            }
+            other => panic!("an empty variable must be refused, got {other:?}"),
+        }
+    }
+
+    /// iOS: the linked runtime, whatever is passed or named.
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn ios_always_uses_the_linked_runtime() {
+        let graph = Path::new("/nonexistent/model.onnx");
+        for (configured, env) in [
+            (None, None),
+            (Some(Path::new("/opt/libonnxruntime.dylib")), None),
+            (None, Some("/opt/libonnxruntime.dylib".into())),
+        ] {
+            assert_eq!(
+                resolve_runtime_path(configured, env, graph).unwrap().source,
+                RuntimeSource::Linked
+            );
+        }
+    }
+
     /// Every refusal of a library names it through its location, so the place it came from
     /// travels with the path.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn a_location_says_which_place_it_came_from() {
         let path = PathBuf::from("/opt/ort").join(RUNTIME_FILE_NAME);
@@ -2806,6 +2955,7 @@ mod tests {
     /// "no embedding backend is available in this build" — what a build without the
     /// feature says — it sends whoever reads `last_error` to rebuild an application that
     /// only needs a file put in place.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn a_runtime_that_cannot_be_loaded_is_reported_as_the_runtime_not_as_a_missing_backend() {
         let dir = TempDir::new("no_runtime");
@@ -3500,6 +3650,7 @@ mod tests {
     /// Whether or not a runtime is already loaded in this test process, a file that is
     /// not one is refused as unavailable and named, with the place it came from — never a
     /// panic, which is what `ort`'s own search would have been.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn a_file_that_is_not_a_runtime_library_is_refused_and_named() {
         let not_a_library = located(
@@ -3517,6 +3668,7 @@ mod tests {
     /// One runtime per process: once one is loaded, asking for another file is an
     /// error that names both, with where each came from, and asking for the same one
     /// again is not — from whichever place.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn a_second_different_runtime_library_is_refused() {
         if !runtime_configured() {

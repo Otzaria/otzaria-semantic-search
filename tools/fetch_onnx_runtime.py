@@ -5,6 +5,12 @@ The reference version remains 1.28.0 and the minimum remains 1.17.0. GitHub
 release assets returned 404; Microsoft's PyPI wheels and NuGet minimum package
 provide the same runtime versions through immutable, checksum-pinned artifacts.
 Only native libraries beside the exact selected member are extracted.
+
+Android's runtime is the `libonnxruntime.so` of Microsoft's `onnxruntime-android` AAR
+(Maven Central). iOS links a static `onnxruntime.xcframework`, the one Microsoft's NuGet
+package carries (the same build as its `onnxruntime-c` pod); it is unpacked whole and
+exported as `ORT_IOS_XCFWK_PATH`, which `ort-sys` links from, instead of
+`OTZARIA_ONNX_RUNTIME`.
 """
 from __future__ import annotations
 
@@ -63,6 +69,8 @@ def fetch_runtime(version: str, platform: str, out: Path, *, pins=None,
         # Check the selected main library before extracting anything.
         if str(member) not in package.namelist():
             raise ValueError(f"runtime archive has no {member}")
+        if member.name.endswith(".xcframework.zip"):
+            return extract_xcframework(package, member, out)
         native = []
         for entry in package.infolist():
             name = PurePosixPath(entry.filename)
@@ -82,6 +90,25 @@ def fetch_runtime(version: str, platform: str, out: Path, *, pins=None,
     return library
 
 
+def extract_xcframework(package: zipfile.ZipFile, member: PurePosixPath, out: Path) -> Path:
+    framework = out / member.name[: -len(".zip")]
+    if framework.exists():
+        shutil.rmtree(framework)
+    nested = out / member.name
+    with package.open(str(member)) as source, nested.open("wb") as destination:
+        shutil.copyfileobj(source, destination)
+    with zipfile.ZipFile(nested) as inner:
+        for entry in inner.infolist():
+            name = PurePosixPath(entry.filename)
+            if name.is_absolute() or ".." in name.parts or name.parts[0] != framework.name:
+                raise ValueError(f"unexpected entry in {member.name}: {entry.filename}")
+        inner.extractall(out)
+    nested.unlink()
+    if not (framework / "Info.plist").is_file():
+        raise ValueError(f"{framework.name} has no Info.plist")
+    return framework.resolve()
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default="1.28.0")
@@ -94,8 +121,10 @@ def main(argv=None) -> int:
         if "\n" in value or "\r" in value:
             raise ValueError("runtime output path cannot contain line breaks")
         if os.environ.get("GITHUB_ENV"):
+            name = ("ORT_IOS_XCFWK_PATH" if library.name.endswith(".xcframework")
+                    else "OTZARIA_ONNX_RUNTIME")
             with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-                env.write(f"OTZARIA_ONNX_RUNTIME={value}\n")
+                env.write(f"{name}={value}\n")
         print(value)
         return 0
     except (ValueError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
