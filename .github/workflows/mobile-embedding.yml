@@ -1,0 +1,244 @@
+name: Mobile embedding
+
+# Query embedding on Android and iOS: the ONNX backend built for every phone target,
+# then run on an Android emulator and an iOS simulator through
+# `examples/onnx_device_smoke.rs` — the fixture's token ids exactly, its vectors against
+# the Python reference, and a book indexed and searched through the engine. With the
+# OTZARIA_HF_TOKEN secret, also the production int8 graph: latency, peak memory and
+# vectors, compared with the same graph on the runner itself.
+on:
+  push:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/semantic/onnx_backend.rs"
+      - "src/semantic/backend.rs"
+      - "src/semantic/embedding.rs"
+      - "src/semantic/mod.rs"
+      - "examples/onnx_device_smoke.rs"
+      - "tests/onnx_backend.rs"
+      - "tools/fetch_onnx_runtime.py"
+      - "tools/onnx_runtime_artifacts.json"
+      - ".github/workflows/mobile-embedding.yml"
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The production graph, from the private mirror the golden job reads.
+  MODEL_URL: https://huggingface.co/otzaria/judaic-semantic-round2-onnx-zayit/resolve/main
+  # Clippy's `missing_const_for_thread_local` misfires on Android, where the
+  # initializers it flags are already `const`.
+  CLIPPY_FLAGS: -D warnings -A clippy::missing_const_for_thread_local
+
+jobs:
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_API: "24"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: mobile-android
+
+      - name: Point Cargo at the NDK
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for target in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android; do
+            clang="${target/armv7-/armv7a-}$ANDROID_API-clang"
+            upper="$(echo "$target" | tr 'a-z-' 'A-Z_')"
+            lower="${target//-/_}"
+            {
+              echo "CARGO_TARGET_${upper}_LINKER=$bin/$clang"
+              echo "CC_${lower}=$bin/$clang"
+              echo "AR_${lower}=$bin/llvm-ar"
+            } >> "$GITHUB_ENV"
+          done
+
+      - name: Clippy, every Android ABI
+        run: |
+          for target in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android; do
+            cargo clippy --target "$target" --lib --tests --examples --features onnx-backend -- $CLIPPY_FLAGS
+          done
+
+      - name: Build the device smoke test (x86_64, the emulator's ABI)
+        run: cargo build --release --target x86_64-linux-android --features onnx-backend --example onnx_device_smoke
+
+      # The AAR's libonnxruntime.so, the file an application ships in its APK.
+      - name: Fetch pinned ONNX Runtime 1.28.0 (Android x86_64)
+        run: |
+          so=$(GITHUB_ENV= python3 tools/fetch_onnx_runtime.py --platform android-x86_64 --out "$RUNNER_TEMP/ort-android")
+          echo "ANDROID_ORT=$so" >> "$GITHUB_ENV"
+
+      - name: Fetch the model package
+        id: model
+        env:
+          HF_TOKEN: ${{ secrets.OTZARIA_HF_TOKEN }}
+        run: |
+          if [ -z "${HF_TOKEN:-}" ]; then
+            echo "::notice::OTZARIA_HF_TOKEN is not set: the production graph is not measured on the emulator."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/model"
+          for file in seforim-embed-round2-int8.onnx tokenizer.json; do
+            printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" |
+              curl -fSL --retry 5 --retry-all-errors --output "$RUNNER_TEMP/model/$file" -K - "$MODEL_URL/$file"
+          done
+          expected=$(python3 -c "import json; print(json.load(open('tests/data/onnx_golden_vectors_int8.json'))['header']['graph_sha256'])")
+          actual=$(sha256sum "$RUNNER_TEMP/model/seforim-embed-round2-int8.onnx" | cut -d' ' -f1)
+          [ "$expected" = "$actual" ] || { echo "::error::int8 graph SHA-256 $actual, expected $expected"; exit 1; }
+          echo "graph=$RUNNER_TEMP/model/seforim-embed-round2-int8.onnx" >> "$GITHUB_OUTPUT"
+
+      # The runner's own CPU, through Microsoft's Linux build: what the emulator's vectors
+      # are compared with.
+      - name: The production graph on the runner
+        if: steps.model.outputs.graph != ''
+        run: |
+          export OTZARIA_ONNX_RUNTIME="$(GITHUB_ENV= python3 tools/fetch_onnx_runtime.py --platform linux-x64 --out "$RUNNER_TEMP/ort-linux")"
+          cargo run --release --features onnx-backend --example onnx_device_smoke -- \
+            model "${{ steps.model.outputs.graph }}" "$RUNNER_TEMP/host.json" 1 10
+
+      - name: Write the emulator script
+        run: |
+          cat > "$RUNNER_TEMP/android-smoke.sh" <<'EOF'
+          set -eu
+          D=/data/local/tmp/ox
+          adb shell mkdir -p $D/fixture $D/model
+          adb push target/x86_64-linux-android/release/examples/onnx_device_smoke $D/
+          adb push "$ANDROID_ORT" $D/libonnxruntime.so
+          adb push tests/data/onnx_fixture/. $D/fixture/
+          adb shell "chmod +x $D/onnx_device_smoke"
+          # No OTZARIA_ONNX_RUNTIME: the runtime is found by soname, as in an APK.
+          adb shell "cd $D && LD_LIBRARY_PATH=$D ./onnx_device_smoke fixture $D/fixture"
+          if [ -n "${GRAPH:-}" ]; then
+            adb push "$GRAPH" "$(dirname "$GRAPH")/tokenizer.json" $D/model/
+            for threads in 1 2; do
+              adb shell "cd $D && LD_LIBRARY_PATH=$D ./onnx_device_smoke model $D/model/$(basename "$GRAPH") $D/emulator-t$threads.json $threads 10"
+              adb pull $D/emulator-t$threads.json "$RUNNER_TEMP/"
+            done
+          fi
+          EOF
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run on the emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          GRAPH: ${{ steps.model.outputs.graph }}
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          cores: 2
+          ram-size: 2048M
+          disable-animations: true
+          emulator-options: -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect
+          script: bash "$RUNNER_TEMP/android-smoke.sh"
+
+      - name: Emulator against the runner
+        if: steps.model.outputs.graph != ''
+        run: |
+          export OTZARIA_ONNX_RUNTIME="$(GITHUB_ENV= python3 tools/fetch_onnx_runtime.py --platform linux-x64 --out "$RUNNER_TEMP/ort-linux")"
+          cargo run --release --features onnx-backend --example onnx_device_smoke -- \
+            compare "$RUNNER_TEMP/host.json" "$RUNNER_TEMP/emulator-t1.json"
+
+      - name: Keep the measurements
+        if: steps.model.outputs.graph != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mobile-embedding-android
+          path: ${{ runner.temp }}/*.json
+          retention-days: 14
+
+  ios:
+    name: iOS
+    runs-on: macos-15
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.1"
+      IPHONESIMULATOR_DEPLOYMENT_TARGET: "15.1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: clippy
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: mobile-ios
+
+      # Exports ORT_IOS_XCFWK_PATH, which ort-sys links the static framework from.
+      - name: Fetch pinned ONNX Runtime 1.28.0 (iOS xcframework)
+        run: python3 tools/fetch_onnx_runtime.py --platform ios --out "$RUNNER_TEMP/ort-ios"
+
+      - name: Clippy, device and simulator
+        run: |
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo clippy --target "$target" --lib --tests --examples --features onnx-backend -- $CLIPPY_FLAGS
+          done
+
+      # The device build only links: the runtime and the engine in one arm64 binary.
+      - name: Build the device smoke test (device and simulator)
+        run: |
+          cargo build --release --target aarch64-apple-ios --features onnx-backend --example onnx_device_smoke
+          cargo build --release --target aarch64-apple-ios-sim --features onnx-backend --example onnx_device_smoke
+          ls -l target/aarch64-apple-ios/release/examples/onnx_device_smoke
+
+      - name: Boot a simulator
+        run: |
+          udid=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          ios = sorted((r, d) for r, ds in devices.items() if 'iOS' in r for d in ds if d['name'].startswith('iPhone'))
+          print(ios[-1][1]['udid'])")
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid"
+          echo "SIM=$udid" >> "$GITHUB_ENV"
+
+      - name: Run on the simulator
+        run: |
+          xcrun simctl spawn "$SIM" target/aarch64-apple-ios-sim/release/examples/onnx_device_smoke \
+            fixture "$GITHUB_WORKSPACE/tests/data/onnx_fixture"
+
+      - name: The production graph, simulator against the runner
+        env:
+          HF_TOKEN: ${{ secrets.OTZARIA_HF_TOKEN }}
+        run: |
+          if [ -z "${HF_TOKEN:-}" ]; then
+            echo "::notice::OTZARIA_HF_TOKEN is not set: the production graph is not measured on the simulator."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/model"
+          for file in seforim-embed-round2-int8.onnx tokenizer.json; do
+            printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" |
+              curl -fSL --retry 5 --retry-all-errors --output "$RUNNER_TEMP/model/$file" -K - "$MODEL_URL/$file"
+          done
+          graph="$RUNNER_TEMP/model/seforim-embed-round2-int8.onnx"
+          xcrun simctl spawn "$SIM" target/aarch64-apple-ios-sim/release/examples/onnx_device_smoke \
+            model "$graph" "$RUNNER_TEMP/simulator.json" 1 10
+          export OTZARIA_ONNX_RUNTIME="$(GITHUB_ENV= python3 tools/fetch_onnx_runtime.py --platform macos-arm64 --out "$RUNNER_TEMP/ort-macos")"
+          cargo run --release --features onnx-backend --example onnx_device_smoke -- \
+            model "$graph" "$RUNNER_TEMP/host.json" 1 10
+          cargo run --release --features onnx-backend --example onnx_device_smoke -- \
+            compare "$RUNNER_TEMP/host.json" "$RUNNER_TEMP/simulator.json"
