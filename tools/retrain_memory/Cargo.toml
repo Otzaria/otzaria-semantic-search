@@ -1,0 +1,28 @@
+# Requirement 9's check (docs/REQUIREMENTS.md): a synthetic set at the real library's scale,
+# and the retrain installed into it with its peak memory measured. Run by
+# .github/workflows/retrain-memory.yml; see tools/retrain_memory/README.md.
+[package]
+name = "retrain-memory"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+# The install's signature before the bounded relist, for the baseline's report.
+baseline = []
+
+[dependencies]
+otzaria-semantic-search = { path = "../..", features = ["faiss-ivf"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[profile.release]
+debug = false

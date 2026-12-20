@@ -25,6 +25,22 @@ on:
       ivf-cli:
         type: boolean
         default: false
+      # Requirement 9: the retrain installed into the synthetic set cached under this key
+      # (retrain-memory.yml), its peak memory measured (tools/retrain_memory/measure.sh).
+      retrain-memory-key:
+        type: string
+        default: ""
+      # Fail above this peak resident set, in MB; 0 reports only.
+      retrain-memory-limit:
+        type: number
+        default: 0
+      # Measure the crate at this commit instead, the tool copied into it.
+      retrain-memory-ref:
+        type: string
+        default: ""
+      retrain-memory-label:
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -106,3 +122,48 @@ jobs:
           OTZARIA_IVF_PYTHON="$(python -c 'import sys; print(sys.executable)')"
           export OTZARIA_IVF_PYTHON
           cargo test --features faiss-ivf --target "$RUST_TARGET" --test ivf_delta_cli -- --ignored
+
+      - name: Restore the synthetic set
+        if: inputs.retrain-memory-key != ''
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: retrain-data
+          key: ${{ inputs.retrain-memory-key }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
+      - name: Check out the measured commit
+        if: inputs.retrain-memory-key != '' && inputs.retrain-memory-ref != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.retrain-memory-ref }}
+          path: measured
+
+      - name: Measure the retrain's memory
+        if: inputs.retrain-memory-key != ''
+        env:
+          LIMIT: ${{ inputs.retrain-memory-limit }}
+          LABEL: ${{ inputs.retrain-memory-label }}
+          REF: ${{ inputs.retrain-memory-ref }}
+        run: |
+          df -h .
+          tool="$PWD/tools/retrain_memory"
+          features=()
+          if [ -n "$REF" ]; then
+            rm -rf measured/tools/retrain_memory
+            cp -R tools/retrain_memory measured/tools/retrain_memory
+            tool="$PWD/measured/tools/retrain_memory"
+            features=(--features baseline)
+          fi
+          (cd "$tool" && cargo build --release "${features[@]}")
+          bin="$tool/target/release/retrain-memory"
+          tools/retrain_memory/measure.sh "$bin" "$PWD/retrain-data" "$LABEL" "$LIMIT" "$PWD/retrain-memory"
+          rm -rf "$tool/target"
+
+      - name: Upload the measurement
+        if: always() && inputs.retrain-memory-key != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: retrain-memory-${{ inputs.target }}${{ inputs.retrain-memory-ref != '' && '-baseline' || '' }}
+          path: retrain-memory.json
+          if-no-files-found: ignore
