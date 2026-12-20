@@ -9,6 +9,9 @@
 bringing local semantic search to **Otzaria**, the open rabbinic digital library.
 It is not production-ready yet.
 
+The binding requirements for vector search on devices are in
+[docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
+
 The current crate implements chunking, lifecycle contracts, brute-force vector
 search, result fusion, ranking profiles, caches, telemetry, a Rust API seam,
 prototype persistence and packaging, and — behind the non-default `onnx-backend`

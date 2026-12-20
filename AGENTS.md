@@ -1,0 +1,15 @@
+# For everyone working on this repository
+
+The requirements in [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) are binding for every
+change to vector search, its index, its updates and its builds — for people and for AI
+agents alike. Read them before designing anything there.
+
+Conventions:
+
+- Commit under the repository's configured git identity (`git config user.name` /
+  `user.email`); never override it on the command line, and add no co-author or tool
+  trailers.
+- Keep comments short; delete them where the code speaks for itself.
+- Before pushing, run what CI runs for the configurations you touched (`cargo fmt
+  --check`, clippy with `-D warnings`, the tests, and `pytest tools/ivf` for the IVF
+  tools); see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
