@@ -436,6 +436,35 @@ residual — 0.83 GB), במקום 3.05 GB. אותו קובץ `<id>.ivf.faiss`, �
 4.7 ל־SQ8), ולכן רשימות SQ4 נסרקות ב־Rust (`SegmentIvf::search`, ‏3.9 ms, אותן תוצאות); את
 SQ8 ו־PQ סורק FAISS.
 
+### 3.9 עדכון אימון מחדש של ה־centroids (retrain)
+
+אינדקס non-residual (`--no-residual`) מקודד כל וקטור לעצמו, ולכן רשימה רק בוחרת אילו קודים
+נקראים. deltas מקודדים על ה־centroids של ה־base, והרשימות מאבדות איזון ככל שהספרייה גדלה
+(בספרייה האמיתית: max/mean עד 11–12 במקום 3.7). השרת מאמן centroids חדשים ב־k-means של FAISS
+(`train_q1`), שומר את טווחי ה־SQ8, ומפרסם עדכון קטן — בלי אף קוד:
+
+| קובץ | תוכן |
+|---|---|
+| `<id>.retrain.json` | manifest: `format` `otzaria-ivf-retrain`, `formatVersion` 1, `retrainId`, `identityDigest`, `libraryVersion`, `d`, `nlist`, `codes` (`sq8`), `byResidual` (false), `rotated`, `sqSha256` (SHA-256 של `vmin` ואחריו `vdiff`, f32 LE), `centroids` ו־`assignment` (`file`, `sha256`, `size`), `segments` |
+| `<id>.centroids.f32` | `nlist × d` f32 LE, רשימה אחר רשימה |
+| `<id>.assign.u16` | u16 LE לכל slot — חי או מת — של כל segment ב־`segments`, לפי הסדר |
+
+כל רשומה ב־`segments` היא segment שהשרת פרסם מאז ה־base (`id`, `sha256`, `size`, `slots`,
+כפי שהדור במכשיר רושם אותו; ל־segment בלי וקטורים — שלו, `--published`). בספרייה האמיתית
+העדכון שוקל כ־10–17 MB דחוס.
+
+`install_ivf_retrain` במכשיר: בודק את ה־manifest (ואת ה־SHA-256 שלו כשפורסם), גודל ו־SHA-256
+של שני הקבצים, ואז דוחס את הסט (§5.6) כשהאינדקסים נישאים לרשימות שהעדכון נותן, תחת ה־centroids
+שלו (`write_relisted`): segment ואינדקס חדשים, דור חדש בהחלפה אחת. התוצאה זהה בבתים לבנייה של
+השרת על ה־centroids החדשים. כל segment מוצא את הרשימות של ה־slots שלו לפי עצמו (פורסם ונקוב
+בעדכון), לפי `<id>.origin` (נדחס במכשיר מ־segments שפורסמו — כל דחיסה כותבת אותו: magic
+`OXVORIG1`, id ומספר slots, טבלת מקורות `(id, slots)`, ריצות `(מקור, slot ראשון, אורך)`, CRC-32),
+או לפי הרשימות שלו כשהוא כבר על ה־centroids החדשים (delta שנבנה אחרי העדכון). עדכון שאינו
+מכסה segment, אינדקס residual, טווחי SQ אחרים או קבצים שאינם אלה שה־manifest נוקב בהם —
+נדחים לפני שנכתב דבר (`DeltaDoesNotApply`, `PayloadChecksumFailed`,
+`ManifestDisagreesWithPayload`). עדכון שכבר הוחל אינו משנה דבר. אחרי עדכון, deltas נבנים על
+`<id>.quantizer.ivf.faiss` שהשרת שומר (`--base-index`).
+
 ## 4. חוזה הזהות — שדה אחר שדה
 
 הזהות היא [`IndexVersion`](../src/semantic/versioning.rs), בשלוש קבוצות — **14 שדות**.
@@ -760,6 +789,11 @@ slots מושווים למקורם; דור חדש מוחלף פנימה. כל blo
 `refresh_hints` נותנת את ה־slots, המפתחות, ה־hints, ה־extras ובתי הווקטורים של base
 שנבנה מ־v30. סט שיש בו segment בלי וקטורים (§3.7) נדחס ל־segment בלי וקטורים כשהאינדקסים
 שלו ניתנים להעברה, ואחרת מסרב ב־`CommitFailed` שאומר למה.
+
+האינדקס הנישא, טבלת ה־runs והסיבוב נכתבים ליד ה־segment כ־`.next`, ואחריהם סמן
+`<id>.ivf.pending` שנוקב בהם; רק אז הם מוחלפים פנימה, האינדקס אחרון. קריסה אחרי הסמן מושלמת
+בפתיחה הבאה (`recover`): הקבצים נכונים ל־segment הזה בכל דור שמגיש אותו — גם כשהדחיסה כתבה
+segment זהה לקיים. כל דחיסה כותבת גם `<id>.origin` (§3.9).
 
 ### 5.7 פתיחה, טעינה מחדש
 

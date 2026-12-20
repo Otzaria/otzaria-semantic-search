@@ -8,6 +8,10 @@
 //! The file is what FAISS writes for the index: the sources' bytes up to their inverted
 //! lists with the vector count changed, then the lists (sizes `full`), ids ascending in
 //! each, as the build tool's are.
+//!
+//! A retrain ([`write_relisted`]) is the same copy into other lists: non-residual codes
+//! are of each vector itself, so a code moved to a new centroid's list is still the code a
+//! build on that centroid writes.
 
 use super::layout::IvfLayout;
 use super::runs::positions;
@@ -39,7 +43,6 @@ pub fn write_merged(
         return Err(refuse("there are none".to_string()));
     };
     let nlist = first.nlist();
-    let size = first.code_size();
     for source in &sources[1..] {
         if source.nlist() != nlist || !source.same_quantizer(first) {
             return Err(refuse(format!(
@@ -52,6 +55,97 @@ pub fn write_merged(
     let head = first
         .head_bytes(from.len() as u64)
         .ok_or_else(|| refuse(format!("{} stores a direct map", first.path().display())))?;
+    write_lists(
+        sources,
+        slot_counts,
+        from,
+        head,
+        |_, place| Ok((place >> 32) as usize),
+        out,
+    )
+}
+
+/// [`write_merged`] for a retrain: every code copied unchanged, into the list `list_of(new
+/// slot, its list in its source)` names, under `centroids` (`nlist × dim` little-endian `f32`s) in place of the
+/// sources'. The sources must code alike ([`IvfLayout::same_codes`], so non-residual);
+/// their centroids may differ.
+///
+/// # Errors
+///
+/// As [`write_merged`]'s, and [`VectorStoreError::OpenFailed`] for centroids of another
+/// size or a list past the last.
+pub fn write_relisted(
+    sources: &[&IvfLayout],
+    slot_counts: &[u32],
+    from: &[(u16, u32)],
+    centroids: &[u8],
+    list_of: impl Fn(usize, usize) -> Result<u32, String>,
+    out: &Path,
+) -> Result<u64, VectorStoreError> {
+    let refuse = |reason: String| VectorStoreError::OpenFailed {
+        reason: format!("the indexes cannot be relisted: {reason}"),
+    };
+    let Some(first) = sources.first() else {
+        return Err(refuse("there are none".to_string()));
+    };
+    let nlist = first.nlist();
+    for source in sources {
+        if source.nlist() != nlist || !source.same_codes(first) {
+            return Err(refuse(format!(
+                "{} and {} do not code alike, non-residually",
+                first.path().display(),
+                source.path().display()
+            )));
+        }
+    }
+    let range = first.centroids_range();
+    if centroids.len() != range.len() {
+        return Err(refuse(format!(
+            "{} bytes of centroids, and the index holds {}",
+            centroids.len(),
+            range.len()
+        )));
+    }
+    let mut head = first
+        .head_bytes(from.len() as u64)
+        .ok_or_else(|| refuse(format!("{} stores a direct map", first.path().display())))?;
+    head[range].copy_from_slice(centroids);
+    write_lists(
+        sources,
+        slot_counts,
+        from,
+        head,
+        |new, place| match list_of(new, (place >> 32) as usize) {
+            Ok(list) if (list as usize) < nlist => Ok(list as usize),
+            Ok(list) => Err(format!(
+                "slot {new}'s list {list} is past the last, {nlist}"
+            )),
+            Err(reason) => Err(reason),
+        },
+        out,
+    )
+    .map_err(|error| match error {
+        VectorStoreError::OpenFailed { reason } => refuse(reason),
+        other => other,
+    })
+}
+
+/// The file: `head`, then every new slot's code, from its source, in the list `list(new
+/// slot, its place in its source)` returns, ids ascending in each.
+fn write_lists(
+    sources: &[&IvfLayout],
+    slot_counts: &[u32],
+    from: &[(u16, u32)],
+    head: Vec<u8>,
+    list: impl Fn(usize, u64) -> Result<usize, String>,
+    out: &Path,
+) -> Result<u64, VectorStoreError> {
+    let refuse = |reason: String| VectorStoreError::OpenFailed {
+        reason: format!("the indexes cannot be merged: {reason}"),
+    };
+    let first = sources[0];
+    let nlist = first.nlist();
+    let size = first.code_size();
     let places: Vec<Vec<u64>> = sources
         .iter()
         .zip(slot_counts)
@@ -67,15 +161,16 @@ pub fn write_merged(
         })
         .collect::<Result<_, _>>()?;
 
-    // Each list's entries, new slots ascending: `(new slot, source, offset in its list)`.
-    let mut lists: Vec<Vec<(u32, u16, u32)>> = vec![Vec::new(); nlist];
+    // Each list's entries, new slots ascending: `(new slot, source, its list, offset in it)`.
+    let mut lists: Vec<Vec<(u32, u16, u32, u32)>> = vec![Vec::new(); nlist];
     for (new, &(seg, slot)) in from.iter().enumerate() {
         let place = places
             .get(seg as usize)
             .and_then(|places| places.get(slot as usize))
             .copied()
             .ok_or_else(|| refuse(format!("segment {seg} has no slot {slot}")))?;
-        lists[(place >> 32) as usize].push((new as u32, seg, place as u32));
+        let to = list(new, place).map_err(refuse)?;
+        lists[to].push((new as u32, seg, (place >> 32) as u32, place as u32));
     }
     drop(places);
 
@@ -93,12 +188,12 @@ pub fn write_merged(
     for list in &lists {
         write(&(list.len() as u64).to_le_bytes())?;
     }
-    for (list, entries) in lists.iter().enumerate() {
-        for &(_, seg, offset) in entries {
+    for entries in &lists {
+        for &(_, seg, list, offset) in entries {
             let at = offset as usize * size;
-            write(&sources[seg as usize].codes(list)[at..at + size])?;
+            write(&sources[seg as usize].codes(list as usize)[at..at + size])?;
         }
-        for &(new, _, _) in entries {
+        for &(new, _, _, _) in entries {
             write(&i64::from(new).to_le_bytes())?;
         }
     }

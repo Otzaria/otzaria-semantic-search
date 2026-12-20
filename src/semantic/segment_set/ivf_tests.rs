@@ -786,3 +786,6 @@ fn compact_codes_beside_full_segments_answer_as_the_scan() {
         assert_eq!(exact, via_ivf, "{description}");
     }
 }
+
+#[path = "retrain_tests.rs"]
+mod retrain_tests;

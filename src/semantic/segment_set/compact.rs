@@ -12,8 +12,10 @@
 //! sources expose only the anchor column and conservatively keep unverified windows.
 //! Vectors remain deduplicated: the first appearance takes a slot, later books an extra.
 
-use super::files::{self, io_error, Durable, SetLock, SetSegment, STAGING_DIR};
-use super::install::{full_or_io, NewGeneration};
+use super::files::{self, io_error, Durable, SetLock, SetSegment, SEGMENTS_DIR, STAGING_DIR};
+use super::install::{full_or_io, reached, NewGeneration, Step};
+use super::origin::{origin_path, Origin};
+use super::retrain::{max_over_mean, Retrain, SourceLists};
 use super::{recover, retry, space, SegmentSet, SetInfo};
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
@@ -138,12 +140,107 @@ pub fn compact(
     live: Option<&dyn LiveKeySource>,
     cancel: &CancellationToken,
 ) -> Result<CompactionReport, SemanticSearchError> {
+    compact_with(dir, policy, live, None, cancel)
+}
+
+/// A retrain release a compaction moves the set's codes by, and what it found.
+pub(super) struct Relist<'a> {
+    pub retrain: &'a Retrain,
+    pub outcome: RelistOutcome,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RelistOutcome {
+    pub already_applied: bool,
+    pub segments_before: u32,
+    pub max_over_mean_before: f64,
+    pub max_over_mean_after: f64,
+}
+
+impl<'a> Relist<'a> {
+    pub fn new(retrain: &'a Retrain) -> Self {
+        Self {
+            retrain,
+            outcome: RelistOutcome::default(),
+        }
+    }
+}
+
+/// [`compact`], and — given `relist` — every index carried over into the lists a retrain
+/// release names, under its centroids, or nothing done if every index is on them already.
+pub(super) fn compact_with(
+    dir: &Path,
+    policy: &CompactionPolicy,
+    live: Option<&dyn LiveKeySource>,
+    mut relist: Option<&mut Relist<'_>>,
+    cancel: &CancellationToken,
+) -> Result<CompactionReport, SemanticSearchError> {
     let started = Instant::now();
     let _lock = SetLock::take(dir)?;
     recover(dir)?;
-    let set = SegmentSet::open_unlocked(dir)?;
+    // Held as an option so its mappings can go before a file they map is replaced.
+    let mut open = Some(SegmentSet::open_unlocked(dir)?);
+    let set = open.as_ref().expect("just opened");
     let info = set.info().clone();
     let slots_before = info.slots_live + info.slots_dead;
+    let unchanged = |reason: &str| CompactionReport {
+        compacted: false,
+        reason: reason.to_string(),
+        generation: info.generation,
+        bytes_before: info.bytes_on_disk,
+        bytes_after: info.bytes_on_disk,
+        slots_before,
+        slots_after: slots_before,
+        records_pruned: 0,
+        hints_refreshed: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    };
+
+    // A retrain: every segment's index, carried over whatever its centroids, and each
+    // segment's way to its slots' new lists — or nothing to do.
+    let relisted = match relist.as_deref_mut() {
+        None => None,
+        Some(job) => {
+            let refuse = |reason: String| ArtifactError::DeltaDoesNotApply {
+                field: "retrain.segments",
+                reason,
+            };
+            let mut carried = carry_sources(set.segments(), false).map_err(refuse)?;
+            let manifest = &job.retrain.manifest;
+            if manifest.rotated != carried.rotation.is_some() {
+                return Err(refuse(format!(
+                    "the release is {}rotated and the set's indexes are {}",
+                    if manifest.rotated { "" } else { "not " },
+                    if carried.rotation.is_some() {
+                        "rotated"
+                    } else {
+                        "not"
+                    }
+                ))
+                .into());
+            }
+            job.outcome.segments_before = set.segments().len() as u32;
+            job.outcome.max_over_mean_before = max_over_mean(&carried.layouts);
+            match job.retrain.plan(set, &carried.layouts).map_err(refuse)? {
+                None => {
+                    job.outcome.already_applied = true;
+                    job.outcome.max_over_mean_after = job.outcome.max_over_mean_before;
+                    return Ok(unchanged(
+                        "every index is on the retrain's centroids already",
+                    ));
+                }
+                Some(plan) => {
+                    // The rotation stays; its header names the centroids it goes with.
+                    if let Some(rotation) = carried.rotation.as_mut() {
+                        let crc = u64::from(crc32fast::hash(&job.retrain.centroids));
+                        rotation[16..24].copy_from_slice(&crc.to_le_bytes());
+                    }
+                    Some((carried, plan))
+                }
+            }
+        }
+    };
+
     let Some(reason) = policy.wants(&info) else {
         return Ok(CompactionReport {
             compacted: false,
@@ -164,29 +261,36 @@ pub fn compact(
     // not on one quantizer and rotation that cannot be done, and re-encoding those codes
     // into a full segment would be worse than either, as large as the full one, with no
     // index to search it by — so the compaction is refused.
-    let carried = match set.segments().iter().find(|segment| !segment.has_vectors()) {
-        None => None,
-        Some(vectorless) => Some(
-            carry_sources(set.segments())
-                .and_then(|carried| {
-                    let kind = carried.layouts[0].kind();
-                    if kind.scores_alone() {
-                        Ok(carried)
-                    } else {
-                        Err(format!("{kind} codes cannot keep a segment's vectors"))
-                    }
-                })
-                .map_err(|reason| VectorStoreError::CommitFailed {
-                    reason: format!(
+    let vectorless = set.segments().iter().any(|segment| !segment.has_vectors());
+    let (mut carried, lists) = match relisted {
+        Some((carried, plan)) => (Some(carried), Some(plan)),
+        None => (None, None),
+    };
+    if carried.is_none() {
+        carried = match set.segments().iter().find(|segment| !segment.has_vectors()) {
+            None => None,
+            Some(vectorless) => Some(
+                carry_sources(set.segments(), true)
+                    .and_then(|carried| {
+                        let kind = carried.layouts[0].kind();
+                        if kind.scores_alone() {
+                            Ok(carried)
+                        } else {
+                            Err(format!("{kind} codes cannot keep a segment's vectors"))
+                        }
+                    })
+                    .map_err(|reason| VectorStoreError::CommitFailed {
+                        reason: format!(
                         "{} cannot be compacted: segment {} keeps its vectors in its IVF index, \
                          and the indexes cannot be carried over to the compacted segment: \
                          {reason}",
                         dir.display(),
                         vectorless.path().display()
                     ),
-                })?,
-        ),
-    };
+                    })?,
+            ),
+        };
+    }
 
     let codec = set.codec().clone();
     let width = codec.bytes_per_vector() as u64 + if codec.has_vector_scales() { 4 } else { 0 };
@@ -425,10 +529,17 @@ pub fn compact(
     let carried_index = match &carried {
         None => None,
         Some(carried) => {
-            let (index, binding) = carried.write_index(&staging, segments, &order, true, cancel)?;
-            builder
-                .set_vectorless(binding.expect("asked for"))
-                .map_err(io_error("the vectorless segment".to_string()))?;
+            let relisted = match (&relist, &lists) {
+                (Some(job), Some(lists)) => Some((job.retrain, lists.as_slice())),
+                _ => None,
+            };
+            let (index, binding) =
+                carried.write_index(&staging, segments, &order, vectorless, relisted, cancel)?;
+            if vectorless {
+                builder
+                    .set_vectorless(binding.expect("asked for"))
+                    .map_err(io_error("the vectorless segment".to_string()))?;
+            }
             Some(index)
         }
     };
@@ -437,7 +548,7 @@ pub fn compact(
             .write(&partial)
             .map_err(|error| full_or_io(error, &partial, needed, 0))?;
         for (index, (seg, slot)) in order.iter().enumerate() {
-            if carried_index.is_some() {
+            if vectorless {
                 break;
             }
             if index % 4096 == 0 && cancel.is_cancelled() {
@@ -494,8 +605,13 @@ pub fn compact(
         }
     }
 
+    if carried_index.is_some() {
+        reached(Step::Staged)?;
+    }
+
     // 6. Publish it as a generation of its own. Its id names its content: a file of that name
     // already there holds these bytes — the same compaction, done before — or is damage.
+    let origin = origin_of(set, &order, written.segment_id);
     let id = hex(&written.segment_id);
     let file = files::segment_file(&id);
     let target = dir.join(&file);
@@ -513,16 +629,26 @@ pub fn compact(
             .map_err(io_error(format!("removing {}", partial.display())))?;
     }
     let segment = Segment::open(&target)?;
-    match (&carried, &carried_index) {
+    if let Some(origin) = &origin {
+        let path = origin_path(&target);
+        files::write_atomically(&path, &origin.to_bytes())
+            .map_err(io_error(format!("writing {}", path.display())))?;
+    }
+    let document = document.clone();
+    let base = set.pointer().clone();
+    match (&mut carried, &carried_index) {
         (Some(carried), Some(index)) => {
-            carried
-                .place(index, &segment)
-                .map_err(|reason| VectorStoreError::CommitFailed {
-                    reason: format!(
-                        "{}: the compacted segment's index could not be placed: {reason}",
-                        dir.display()
-                    ),
-                })?
+            // Nothing of the sources stays mapped: the index may replace one of theirs, when
+            // the compaction rewrote a segment to its own bytes.
+            carried.layouts.clear();
+            open = None;
+            carried.place(dir, index, &segment)?;
+            reached(Step::IvfPlaced)?;
+            if let Some(job) = relist {
+                let (index_at, _) = crate::semantic::ivf::sidecar_paths(segment.path());
+                let layout = crate::semantic::ivf::layout::IvfLayout::open(&index_at)?;
+                job.outcome.max_over_mean_after = max_over_mean([&layout]);
+            }
         }
         _ => carry_ivf(dir, segments, &order, &segment, cancel),
     }
@@ -550,8 +676,7 @@ pub fn compact(
         cancel,
     )?;
     drop(segment);
-    let base = set.pointer().clone();
-    drop(set);
+    drop(open);
     let committed = generation.commit(dir, Some(&base))?;
     log::info!(
         "Compacted {} ({reason}): {} segment(s) and {slots_before} slot(s) into one of {}, \
@@ -581,7 +706,9 @@ struct Carried {
     rotation: Option<Vec<u8>>,
 }
 
-fn carry_sources(sources: &[Segment]) -> Result<Carried, String> {
+/// `one_quantizer`: the same centroids too, as a merge needs; a retrain only needs the
+/// codes alike, which the relisting checks.
+fn carry_sources(sources: &[Segment], one_quantizer: bool) -> Result<Carried, String> {
     use crate::semantic::ivf::layout::IvfLayout;
     use crate::semantic::ivf::runs::Runs;
     use crate::semantic::ivf::{rotation_path, sidecar_paths};
@@ -603,7 +730,7 @@ fn carry_sources(sources: &[Segment]) -> Result<Carried, String> {
     let nlist = first.nlist();
     if let Some(other) = layouts
         .iter()
-        .find(|layout| layout.nlist() != nlist || !layout.same_quantizer(first))
+        .find(|layout| layout.nlist() != nlist || (one_quantizer && !layout.same_quantizer(first)))
     {
         return Err(format!(
             "{} and {} are not on one quantizer",
@@ -634,6 +761,7 @@ impl Carried {
         sources: &[Segment],
         order: &[(u16, u32)],
         bind: bool,
+        relisted: Option<(&Retrain, &[SourceLists])>,
         cancel: &CancellationToken,
     ) -> Result<
         (
@@ -643,13 +771,26 @@ impl Carried {
         SemanticSearchError,
     > {
         use crate::semantic::ivf::layout::IvfLayout;
-        use crate::semantic::ivf::merge::write_merged;
+        use crate::semantic::ivf::merge::{write_merged, write_relisted};
         use crate::semantic::oxv::format::{IvfBinding, BINDING_ROTATED};
         let index = staging.join("compacted.ivf.faiss.partial");
         let result = (|| {
             let layouts: Vec<&IvfLayout> = self.layouts.iter().collect();
             let slots: Vec<u32> = sources.iter().map(Segment::slot_count).collect();
-            write_merged(&layouts, &slots, order, &index)?;
+            match relisted {
+                None => write_merged(&layouts, &slots, order, &index)?,
+                Some((retrain, lists)) => write_relisted(
+                    &layouts,
+                    &slots,
+                    order,
+                    &retrain.centroids,
+                    |new, own| {
+                        let (seg, slot) = order[new];
+                        retrain.list(&lists[seg as usize], slot, own)
+                    },
+                    &index,
+                )?,
+            };
             if !bind {
                 return Ok(None);
             }
@@ -678,15 +819,26 @@ impl Carried {
         }
     }
 
-    /// `index`, its rotation and a runs table built for `target`, beside it — the index
-    /// last, so a reader that finds it finds the rest.
-    fn place(&self, index: &Path, target: &Segment) -> Result<(), String> {
+    /// `index`, its rotation and a runs table built for `target`, beside it. Each is first
+    /// written beside it as `.next`, then a marker naming them, then each renamed into place
+    /// — the index last, so a reader that finds it finds the rest. Should that be cut off,
+    /// the next [`recover`] finishes it: the files are right for `target` whichever
+    /// generation serves it.
+    fn place(&self, dir: &Path, index: &Path, target: &Segment) -> Result<(), SemanticSearchError> {
         use crate::semantic::ivf::layout::IvfLayout;
         use crate::semantic::ivf::runs::{build_runs, Runs};
         use crate::semantic::ivf::{rotation_path, sidecar_paths};
+        let failed = |reason: String| VectorStoreError::CommitFailed {
+            reason: format!(
+                "{}: the compacted segment's index could not be placed: {reason}",
+                dir.display()
+            ),
+        };
         let (index_at, runs_at) = sidecar_paths(target.path());
-        let runs = index.with_extension("runs.partial");
-        let placed = (|| {
+        let rotation_at = rotation_path(target.path());
+        let mut finals = vec![];
+        let staged = (|| -> Result<(), String> {
+            let runs = next_of(&runs_at);
             let layout = IvfLayout::open(index).map_err(|error| error.to_string())?;
             build_runs(&layout, target)
                 .and_then(|table| table.write(&runs))
@@ -694,22 +846,167 @@ impl Carried {
             Runs::open(&runs, &layout, target)
                 .and_then(|table| table.verify(&layout, target))
                 .map_err(|error| error.to_string())?;
+            drop(layout);
+            fs::File::open(&runs)
+                .and_then(|file| files::sync_file(&file, &runs))
+                .map_err(|error| error.to_string())?;
             if let Some(rotation) = &self.rotation {
-                files::write_atomically(&rotation_path(target.path()), rotation)
+                files::write_atomically(&next_of(&rotation_at), rotation)
                     .map_err(|error| error.to_string())?;
+                finals.push(rotation_at.clone());
             }
-            let place = |from: &Path, to: &Path| {
-                files::rename_into_place(from, to).map_err(|error| error.to_string())
-            };
-            place(&runs, &runs_at)?;
-            place(index, &index_at)
+            finals.push(runs_at.clone());
+            files::rename_into_place(index, &next_of(&index_at))
+                .map_err(|error| error.to_string())?;
+            finals.push(index_at.clone());
+            Ok(())
         })();
-        if placed.is_err() {
+        if let Err(reason) = staged {
             let _ = fs::remove_file(index);
-            let _ = fs::remove_file(&runs);
+            for path in [&index_at, &runs_at, &rotation_at] {
+                let _ = fs::remove_file(next_of(path));
+            }
+            return Err(failed(reason).into());
         }
-        placed
+        let names: Vec<String> = finals
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        let marker = target.path().with_extension(PENDING);
+        files::write_atomically(&marker, (names.join("\n") + "\n").as_bytes())
+            .map_err(|error| failed(error.to_string()))?;
+        reached(Step::IvfMarked)?;
+        finish_pending(&marker).map_err(failed)?;
+        Ok(())
     }
+}
+
+/// The extension of the marker that lists a placement's `.next` files, beside the segment.
+const PENDING: &str = "ivf.pending";
+
+/// `path`.next.
+fn next_of(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".next");
+    name.into()
+}
+
+/// Rename every `.next` file `marker` names into place, then remove it. A file already
+/// renamed is skipped, so it can run again after a crash.
+fn finish_pending(marker: &Path) -> Result<(), String> {
+    let segments = marker.parent().unwrap_or(Path::new("."));
+    let names =
+        fs::read_to_string(marker).map_err(|error| format!("{}: {error}", marker.display()))?;
+    for name in names.lines().filter(|name| !name.is_empty()) {
+        let to = segments.join(name);
+        let from = next_of(&to);
+        if from.exists() {
+            files::rename_into_place(&from, &to)
+                .map_err(|error| format!("{}: {error}", to.display()))?;
+        }
+    }
+    retry::remove_file(marker).map_err(|error| format!("{}: {error}", marker.display()))?;
+    files::sync_set_dir(segments).map_err(|error| format!("{}: {error}", segments.display()))
+}
+
+/// Finish every placement a crash cut off after its marker, and remove `.next` files no
+/// marker names. Best effort: one that cannot finish now is left to the next open.
+pub(super) fn finish_placements(dir: &Path) {
+    let segments = dir.join(SEGMENTS_DIR);
+    let Ok(entries) = fs::read_dir(&segments) else {
+        return;
+    };
+    let (mut strays, mut unfinished) = (Vec::new(), false);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(&format!(".{PENDING}")) {
+            if let Err(reason) = finish_pending(&path) {
+                unfinished = true;
+                log::warn!(
+                    "An IVF placement in {} stays unfinished for now: {reason}",
+                    dir.display()
+                );
+            }
+        } else if name.ends_with(".next") {
+            strays.push(path);
+        }
+    }
+    // With every marker done, a `.next` left is a placement cut off before its marker.
+    if !unfinished {
+        for path in strays {
+            if path.exists() {
+                let _ = retry::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Where each slot of a compaction of `set` in `order` came from, in published segments —
+/// a source installed from a release names itself, a compacted one its own origin — or
+/// `None` when a source is neither, as a compaction from before origins were written.
+fn origin_of(set: &SegmentSet, order: &[(u16, u32)], segment_id: [u8; 16]) -> Option<Origin> {
+    let mut table: Vec<([u8; 16], u32)> = Vec::new();
+    let mut index_of = |id: [u8; 16], slots: u32| -> u32 {
+        match table.iter().position(|entry| entry.0 == id) {
+            Some(at) => at as u32,
+            None => {
+                table.push((id, slots));
+                table.len() as u32 - 1
+            }
+        }
+    };
+    enum Source {
+        Published(u32),
+        Compacted(Origin, Vec<u32>),
+    }
+    let mut sources = Vec::new();
+    for (segment, entry) in set.segments().iter().zip(&set.document().segments) {
+        if entry.package_digest.is_some() {
+            sources.push(Source::Published(index_of(
+                segment.segment_id(),
+                segment.slot_count(),
+            )));
+            continue;
+        }
+        match Origin::read(
+            &origin_path(segment.path()),
+            segment.segment_id(),
+            segment.slot_count(),
+        ) {
+            Ok(origin) => {
+                let map = origin
+                    .sources
+                    .iter()
+                    .map(|&(id, slots)| index_of(id, slots))
+                    .collect();
+                sources.push(Source::Compacted(origin, map));
+            }
+            Err(reason) => {
+                log::info!(
+                    "Segment {} has no origin ({reason}); the compacted one has none",
+                    entry.id
+                );
+                return None;
+            }
+        }
+    }
+    let mut from = Vec::with_capacity(order.len());
+    for &(seg, slot) in order {
+        from.push(match &sources[seg as usize] {
+            Source::Published(at) => (*at, slot),
+            Source::Compacted(origin, map) => {
+                let (source, at) = origin.lookup(slot)?;
+                (map[source as usize], at)
+            }
+        });
+    }
+    Some(Origin::from_slots(segment_id, table, from))
 }
 
 /// The compacted segment's IVF index, carried over from its sources' when each has one,
@@ -731,7 +1028,7 @@ fn carry_ivf(
     }
     let started = Instant::now();
     let carried = (|| -> Result<(), String> {
-        let carried = carry_sources(sources)?;
+        let carried = carry_sources(sources, true)?;
         let width = carried.layouts[0].code_size() as u64 + 8;
         let needed = order.len() as u64 * width + (64 << 20);
         if space::available(dir).is_some_and(|available| available < needed) {
@@ -742,9 +1039,11 @@ fn carry_ivf(
         }
         let staging = dir.join(STAGING_DIR);
         let (index, _) = carried
-            .write_index(&staging, sources, order, false, cancel)
+            .write_index(&staging, sources, order, false, None, cancel)
             .map_err(|error| error.to_string())?;
-        carried.place(&index, target)
+        carried
+            .place(dir, &index, target)
+            .map_err(|error| error.to_string())
     })();
     match carried {
         Ok(()) => log::info!(

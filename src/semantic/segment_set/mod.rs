@@ -17,6 +17,7 @@
 //! | [`install_package`] | a segment and its release manifest | a new generation |
 //! | [`install_package_with_ivf`] | the same, and the IVF files the manifest names | a new generation, the index beside its segment |
 //! | [`compact()`] | the set, optionally the live index's keys | a new generation of one segment |
+//! | [`install_ivf_retrain`] | a server's retrain release for the set's indexes | a compaction, its codes moved to the release's lists |
 //! | [`retire_previous`] | the directory | drops `PREVIOUS`, and its garbage with it |
 //! | [`info()`] | the directory | nothing |
 //! | [`scrub`] | the directory | marks a damaged segment |
@@ -38,6 +39,8 @@ mod files;
 mod install;
 #[cfg(all(test, feature = "faiss-ivf"))]
 mod ivf_tests;
+mod origin;
+mod retrain;
 mod retry;
 mod sidecar;
 mod space;
@@ -50,6 +53,10 @@ pub use compact::{compact, CompactionPolicy, CompactionReport};
 pub use install::{
     install_package, install_package_with_ivf, ApplyReport, InstallExpectation, InstallSource,
     IvfFiles, ReleaseFile, ReleaseIvf, ReleaseManifest, ReleaseSegment,
+};
+pub use retrain::{
+    install_ivf_retrain, RetrainFile, RetrainFiles, RetrainManifest, RetrainReport, RetrainSegment,
+    RETRAIN_FORMAT, RETRAIN_FORMAT_VERSION,
 };
 pub use sidecar::{install_ivf, IvfInstallReport, IvfSource};
 
@@ -1465,6 +1472,7 @@ pub(crate) fn recover(dir: &Path) -> Result<(), ArtifactError> {
             retry::remove_file(&path).map_err(io_error(format!("removing {}", path.display())))?;
         }
     }
+    compact::finish_placements(dir);
     collect_garbage(dir);
     Ok(())
 }

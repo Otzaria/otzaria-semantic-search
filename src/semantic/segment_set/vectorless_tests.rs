@@ -1193,3 +1193,91 @@ fn downloads_in_incoming_are_taken_with_the_segment_and_given_back_when_the_inst
     assert!(!set.segments()[0].has_vectors());
     assert_eq!(set.ivf_segments(), 1);
 }
+
+/// A retrain of a set whose base is vectorless — its vectors are its index's codes — moves
+/// those codes into the release's lists as it moves the full set's: the vectorless
+/// compacted segment names the relisted index, which is the full set's byte for byte, and
+/// both answer alike.
+#[test]
+fn a_vectorless_set_takes_a_retrain_as_the_full_one_does() {
+    use super::retrain::testing::release;
+    use super::{install_ivf_retrain, RetrainSegment};
+    let pair = pair_with("vectorless_retrain", true, false);
+    let (full_dir, vectorless_dir) = (pair.full_dir.clone(), pair.vectorless_dir.clone());
+    let vectors: Vec<Vec<f32>> = pair.full.segments().iter().map(decoded).collect();
+    let like = sidecar_paths(pair.full.segments()[0].path()).0;
+    let digest = hex(&pair.full.segments()[0].identity_digest());
+    let mut random = Random(99);
+    let train: Vec<f32> = (0..2000).flat_map(|_| random.unit(DIM)).collect();
+    let other = pair_work(&full_dir).join("other.ivf.faiss");
+    write_test_index_non_residual(&other, DIM, NLIST, &train, &train[..DIM * NLIST]);
+    let centroids = IvfLayout::open(&other)
+        .unwrap()
+        .all_centroid_bytes()
+        .to_vec();
+    let entries = |set: &SegmentSet| -> Vec<(RetrainSegment, Vec<f32>)> {
+        set.segments()
+            .iter()
+            .zip(&set.document().segments)
+            .zip(&vectors)
+            .map(|((segment, entry), vectors)| {
+                (
+                    RetrainSegment {
+                        id: entry.id.clone(),
+                        sha256: entry.sha256.clone(),
+                        size: entry.size,
+                        slots: segment.slot_count(),
+                    },
+                    vectors.clone(),
+                )
+            })
+            .collect()
+    };
+    let releases = [
+        release(
+            &pair_work(&full_dir).join("rf"),
+            &like,
+            &centroids,
+            &entries(&pair.full),
+            &digest,
+        ),
+        release(
+            &pair_work(&full_dir).join("rv"),
+            &like,
+            &centroids,
+            &entries(&pair.vectorless),
+            &digest,
+        ),
+    ];
+    drop(pair.full);
+    drop(pair.vectorless);
+    let cancel = CancellationToken::new();
+    for (dir, release) in [&full_dir, &vectorless_dir].into_iter().zip(&releases) {
+        let report = install_ivf_retrain(dir, &release.files(), None, None, &cancel).unwrap();
+        assert!(!report.already_applied);
+    }
+    let full = SegmentSet::open(&full_dir).unwrap();
+    let vectorless = SegmentSet::open(&vectorless_dir).unwrap();
+    assert!(!vectorless.segments()[0].has_vectors());
+    assert_eq!((full.ivf_segments(), vectorless.ivf_segments()), (1, 1));
+    let index = |set: &SegmentSet| fs::read(sidecar_paths(set.segments()[0].path()).0).unwrap();
+    assert_eq!(index(&full), index(&vectorless));
+    let layout = IvfLayout::open(&sidecar_paths(full.segments()[0].path()).0).unwrap();
+    assert_eq!(layout.all_centroid_bytes(), &centroids[..]);
+    let mut random = Random(23);
+    for _ in 0..3 {
+        let query = random.unit(DIM);
+        for top_k in [10, 5_000] {
+            let request = request(top_k, None);
+            assert_eq!(
+                scans(&full, &query, &request, &[]),
+                scans(&vectorless, &query, &request, &[])
+            );
+        }
+    }
+}
+
+/// The work directory a pair's set lies in.
+fn pair_work(set_dir: &Path) -> PathBuf {
+    set_dir.parent().unwrap().to_path_buf()
+}

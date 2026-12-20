@@ -376,6 +376,13 @@ is built. Otherwise (a delta trained alone, or without an index) the compacted
 segment is scanned exactly until the next base. So deltas should always be built on the
 published base's quantizer.
 
+Fixed centroids keep recall but let the lists grow unbalanced as the library grows or
+drifts. After each delta, run `tools/ivf/retrain_ivf.py check` on the set's indexes; when it
+asks for a retrain, `retrain_ivf.py release --segments <base> <deltas…> --index <current
+quantizer> --warehouse <dir>` trains new centroids, keeps the SQ8 ranges, and writes the
+retrain release (`docs/ARTIFACT_CONTRACT.md` §3.9) and `<id>.quantizer.ivf.faiss` — the
+`--base-index` of every delta built after it. Devices install it with `install_ivf_retrain`.
+
 A removed book's records go when their keys go. A record of a removed book whose key
 lives on in another book stays in the device's set, and a resolver drops it as stale. A
 compaction keeps it too, because a `LiveKeySource` that does not know a book keeps that

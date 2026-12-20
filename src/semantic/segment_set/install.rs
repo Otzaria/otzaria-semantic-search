@@ -279,6 +279,9 @@ pub(crate) enum Step {
     Staged,
     /// The IVF files are beside the placed segment; no provenance or generation yet.
     IvfPlaced,
+    /// A compaction's carried index and runs are beside its segment as `.next`, and the
+    /// marker naming them is written; none is renamed into place yet.
+    IvfMarked,
     Moved,
     GenerationWritten,
     PreviousWritten,

@@ -633,6 +633,36 @@ impl IvfLayout {
             && self.map[self.centroids.clone()] == other.map[other.centroids.clone()]
     }
 
+    /// Whether `other` codes every vector to the same bytes, whatever list it files it in:
+    /// both non-residual, of one code and one set of scalar ranges. Their centroids may
+    /// differ — a retrain changes nothing else.
+    pub fn same_codes(&self, other: &IvfLayout) -> bool {
+        let scalar = |layout: &IvfLayout| match &layout.quantizer {
+            Quantizer::Scalar { kind, vmin, vdiff } => Some((*kind, vmin.clone(), vdiff.clone())),
+            Quantizer::Product { .. } => None,
+        };
+        !self.by_residual
+            && !other.by_residual
+            && self.d == other.d
+            && self.code_size == other.code_size
+            && scalar(self).is_some()
+            && scalar(self) == scalar(other)
+    }
+
+    /// Every centroid's bytes, list by list.
+    pub fn all_centroid_bytes(&self) -> &[u8] {
+        &self.map[self.centroids.clone()]
+    }
+
+    /// The scalar ranges as stored: `vmin` then `vdiff`, little-endian `f32`s.
+    pub fn sq_bytes(&self) -> Vec<u8> {
+        self.vmin()
+            .iter()
+            .chain(self.vdiff())
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
