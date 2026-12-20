@@ -17,10 +17,13 @@ builds. A design that misses one is not done, however well it does on the others
 5. **Search unnoticeable on low-end devices.** Not a 1 ms target; a cold first search may
    be a little slower.
 6. **Every platform the app ships on:** Windows, macOS, Linux, Android and iOS.
-7. **In step with the library's own updates.** `seforim.db` book and line ids are internal
-   and can change between library versions: after a library update every vector must
+7. **In step with the library, on its own.** `seforim.db` book ids, line ids and line
+   positions all change between library versions: after a library update every vector must
    still map to the right line, semantic deltas must stay small, and a removed or
-   renumbered line must never come back as a stale result.
+   renumbered line must never come back as a stale result. Semantic updates must not depend
+   on the library's delta files: this repository ships its own updates, from `seforim.db`
+   and its own artifacts alone. Reusing the library delta's ideas, or shipping beside it,
+   is fine.
 8. **Self-contained.** Semantic search depends only on `seforim.db`, not on the lexical
    (Tantivy) search: the corpus and the display text come from `seforim.db`, vectors are
    keyed on something that survives library updates, and hybrid results are merged only
