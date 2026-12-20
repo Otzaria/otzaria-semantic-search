@@ -29,6 +29,10 @@ builds. A design that misses one is not done, however well it does on the others
    keyed on something that survives library updates, and hybrid results are merged only
    through a shared stable key. The repository must be usable on its own by anyone who
    uses `seforim.db`.
+9. **A retrain that never strains the device.** Installing the retrain update on a device
+   uses at most a few hundred MB of memory, measured as the real peak resident set (file
+   pages mapped in counted, not only allocations), and must not strain the device's
+   resources in any other way. Parallel threads are fine when they help.
 
 ## How we work
 

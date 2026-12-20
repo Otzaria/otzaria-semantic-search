@@ -70,7 +70,8 @@ Binding requirements ([docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)): a simple, p
 degradation over time; about today's SQ8 size at high precision (small clipping is fine);
 search unnoticeable on low-end devices (a cold first search may be a little slower);
 Windows, macOS, Linux, Android and iOS; updates in step with the library from
-`seforim.db` alone; no dependency on the lexical search.
+`seforim.db` alone; no dependency on the lexical search; the retrain installs on a device in a
+few hundred MB of memory at most, without straining it.
 
 The approach: FAISS `IndexIVFScalarQuantizer`, 4096 lists, SQ8, `by_residual = False`,
 centroids and SQ8 ranges trained once on the server; every delta encoded on the base's
