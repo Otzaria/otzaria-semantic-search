@@ -55,8 +55,8 @@ pub use install::{
     IvfFiles, ReleaseFile, ReleaseIvf, ReleaseManifest, ReleaseSegment,
 };
 pub use retrain::{
-    install_ivf_retrain, RetrainFile, RetrainFiles, RetrainManifest, RetrainReport, RetrainSegment,
-    RETRAIN_FORMAT, RETRAIN_FORMAT_VERSION,
+    install_ivf_retrain, install_ivf_retrain_within, RetrainFile, RetrainFiles, RetrainManifest,
+    RetrainReport, RetrainSegment, RETRAIN_FORMAT, RETRAIN_FORMAT_VERSION,
 };
 pub use sidecar::{install_ivf, IvfInstallReport, IvfSource};
 
@@ -1472,6 +1472,7 @@ pub(crate) fn recover(dir: &Path) -> Result<(), ArtifactError> {
             retry::remove_file(&path).map_err(io_error(format!("removing {}", path.display())))?;
         }
     }
+    retrain::finish_journal(dir);
     compact::finish_placements(dir);
     collect_garbage(dir);
     Ok(())

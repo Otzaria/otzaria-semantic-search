@@ -15,7 +15,6 @@
 use super::files::{self, io_error, Durable, SetLock, SetSegment, SEGMENTS_DIR, STAGING_DIR};
 use super::install::{full_or_io, reached, NewGeneration, Step};
 use super::origin::{origin_path, Origin};
-use super::retrain::{max_over_mean, Retrain, SourceLists};
 use super::{recover, retry, space, SegmentSet, SetInfo};
 use crate::cancellation::CancellationToken;
 use crate::distribution::package::PackageKind;
@@ -140,41 +139,6 @@ pub fn compact(
     live: Option<&dyn LiveKeySource>,
     cancel: &CancellationToken,
 ) -> Result<CompactionReport, SemanticSearchError> {
-    compact_with(dir, policy, live, None, cancel)
-}
-
-/// A retrain release a compaction moves the set's codes by, and what it found.
-pub(super) struct Relist<'a> {
-    pub retrain: &'a Retrain,
-    pub outcome: RelistOutcome,
-}
-
-#[derive(Debug, Default)]
-pub(super) struct RelistOutcome {
-    pub already_applied: bool,
-    pub segments_before: u32,
-    pub max_over_mean_before: f64,
-    pub max_over_mean_after: f64,
-}
-
-impl<'a> Relist<'a> {
-    pub fn new(retrain: &'a Retrain) -> Self {
-        Self {
-            retrain,
-            outcome: RelistOutcome::default(),
-        }
-    }
-}
-
-/// [`compact`], and — given `relist` — every index carried over into the lists a retrain
-/// release names, under its centroids, or nothing done if every index is on them already.
-pub(super) fn compact_with(
-    dir: &Path,
-    policy: &CompactionPolicy,
-    live: Option<&dyn LiveKeySource>,
-    mut relist: Option<&mut Relist<'_>>,
-    cancel: &CancellationToken,
-) -> Result<CompactionReport, SemanticSearchError> {
     let started = Instant::now();
     let _lock = SetLock::take(dir)?;
     recover(dir)?;
@@ -183,63 +147,6 @@ pub(super) fn compact_with(
     let set = open.as_ref().expect("just opened");
     let info = set.info().clone();
     let slots_before = info.slots_live + info.slots_dead;
-    let unchanged = |reason: &str| CompactionReport {
-        compacted: false,
-        reason: reason.to_string(),
-        generation: info.generation,
-        bytes_before: info.bytes_on_disk,
-        bytes_after: info.bytes_on_disk,
-        slots_before,
-        slots_after: slots_before,
-        records_pruned: 0,
-        hints_refreshed: 0,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    };
-
-    // A retrain: every segment's index, carried over whatever its centroids, and each
-    // segment's way to its slots' new lists — or nothing to do.
-    let relisted = match relist.as_deref_mut() {
-        None => None,
-        Some(job) => {
-            let refuse = |reason: String| ArtifactError::DeltaDoesNotApply {
-                field: "retrain.segments",
-                reason,
-            };
-            let mut carried = carry_sources(set.segments(), false).map_err(refuse)?;
-            let manifest = &job.retrain.manifest;
-            if manifest.rotated != carried.rotation.is_some() {
-                return Err(refuse(format!(
-                    "the release is {}rotated and the set's indexes are {}",
-                    if manifest.rotated { "" } else { "not " },
-                    if carried.rotation.is_some() {
-                        "rotated"
-                    } else {
-                        "not"
-                    }
-                ))
-                .into());
-            }
-            job.outcome.segments_before = set.segments().len() as u32;
-            job.outcome.max_over_mean_before = max_over_mean(&carried.layouts);
-            match job.retrain.plan(set, &carried.layouts).map_err(refuse)? {
-                None => {
-                    job.outcome.already_applied = true;
-                    job.outcome.max_over_mean_after = job.outcome.max_over_mean_before;
-                    return Ok(unchanged(
-                        "every index is on the retrain's centroids already",
-                    ));
-                }
-                Some(plan) => {
-                    // The rotation stays; its header names the centroids it goes with.
-                    if let Some(rotation) = carried.rotation.as_mut() {
-                        let crc = u64::from(crc32fast::hash(&job.retrain.centroids));
-                        rotation[16..24].copy_from_slice(&crc.to_le_bytes());
-                    }
-                    Some((carried, plan))
-                }
-            }
-        }
-    };
 
     let Some(reason) = policy.wants(&info) else {
         return Ok(CompactionReport {
@@ -262,35 +169,29 @@ pub(super) fn compact_with(
     // into a full segment would be worse than either, as large as the full one, with no
     // index to search it by — so the compaction is refused.
     let vectorless = set.segments().iter().any(|segment| !segment.has_vectors());
-    let (mut carried, lists) = match relisted {
-        Some((carried, plan)) => (Some(carried), Some(plan)),
-        None => (None, None),
-    };
-    if carried.is_none() {
-        carried = match set.segments().iter().find(|segment| !segment.has_vectors()) {
-            None => None,
-            Some(vectorless) => Some(
-                carry_sources(set.segments(), true)
-                    .and_then(|carried| {
-                        let kind = carried.layouts[0].kind();
-                        if kind.scores_alone() {
-                            Ok(carried)
-                        } else {
-                            Err(format!("{kind} codes cannot keep a segment's vectors"))
-                        }
-                    })
-                    .map_err(|reason| VectorStoreError::CommitFailed {
-                        reason: format!(
+    let mut carried = match set.segments().iter().find(|segment| !segment.has_vectors()) {
+        None => None,
+        Some(vectorless) => Some(
+            carry_sources(set.segments(), true)
+                .and_then(|carried| {
+                    let kind = carried.layouts[0].kind();
+                    if kind.scores_alone() {
+                        Ok(carried)
+                    } else {
+                        Err(format!("{kind} codes cannot keep a segment's vectors"))
+                    }
+                })
+                .map_err(|reason| VectorStoreError::CommitFailed {
+                    reason: format!(
                         "{} cannot be compacted: segment {} keeps its vectors in its IVF index, \
                          and the indexes cannot be carried over to the compacted segment: \
                          {reason}",
                         dir.display(),
                         vectorless.path().display()
                     ),
-                    })?,
-            ),
-        };
-    }
+                })?,
+        ),
+    };
 
     let codec = set.codec().clone();
     let width = codec.bytes_per_vector() as u64 + if codec.has_vector_scales() { 4 } else { 0 };
@@ -531,12 +432,8 @@ pub(super) fn compact_with(
     let carried_index = match &carried {
         None => None,
         Some(carried) => {
-            let relisted = match (&relist, &lists) {
-                (Some(job), Some(lists)) => Some((job.retrain, lists.as_slice())),
-                _ => None,
-            };
             let (index, binding) =
-                carried.write_index(&staging, segments, &order, vectorless, relisted, cancel)?;
+                carried.write_index(&staging, segments, &order, vectorless, cancel)?;
             if vectorless {
                 builder
                     .set_vectorless(binding.expect("asked for"))
@@ -646,11 +543,6 @@ pub(super) fn compact_with(
             open = None;
             carried.place(dir, index, &segment)?;
             reached(Step::IvfPlaced)?;
-            if let Some(job) = relist {
-                let (index_at, _) = crate::semantic::ivf::sidecar_paths(segment.path());
-                let layout = crate::semantic::ivf::layout::IvfLayout::open(&index_at)?;
-                job.outcome.max_over_mean_after = max_over_mean([&layout]);
-            }
         }
         _ => carry_ivf(dir, segments, &order, &segment, cancel),
     }
@@ -703,14 +595,14 @@ pub(super) fn compact_with(
 
 /// The sources' indexes, checked to be carried over: each beside its segment and bound to
 /// it, all on one quantizer — a base's and the deltas built on it — and one rotation.
-struct Carried {
-    layouts: Vec<crate::semantic::ivf::layout::IvfLayout>,
-    rotation: Option<Vec<u8>>,
+pub(super) struct Carried {
+    pub layouts: Vec<crate::semantic::ivf::layout::IvfLayout>,
+    pub rotation: Option<Vec<u8>>,
 }
 
 /// `one_quantizer`: the same centroids too, as a merge needs; a retrain only needs the
 /// codes alike, which the relisting checks.
-fn carry_sources(sources: &[Segment], one_quantizer: bool) -> Result<Carried, String> {
+pub(super) fn carry_sources(sources: &[Segment], one_quantizer: bool) -> Result<Carried, String> {
     use crate::semantic::ivf::layout::IvfLayout;
     use crate::semantic::ivf::runs::Runs;
     use crate::semantic::ivf::{rotation_path, sidecar_paths};
@@ -763,7 +655,6 @@ impl Carried {
         sources: &[Segment],
         order: &[(u16, u32)],
         bind: bool,
-        relisted: Option<(&Retrain, &[SourceLists])>,
         cancel: &CancellationToken,
     ) -> Result<
         (
@@ -773,26 +664,13 @@ impl Carried {
         SemanticSearchError,
     > {
         use crate::semantic::ivf::layout::IvfLayout;
-        use crate::semantic::ivf::merge::{write_merged, write_relisted};
+        use crate::semantic::ivf::merge::write_merged;
         use crate::semantic::oxv::format::{IvfBinding, BINDING_ROTATED};
         let index = staging.join("compacted.ivf.faiss.partial");
         let result = (|| {
             let layouts: Vec<&IvfLayout> = self.layouts.iter().collect();
             let slots: Vec<u32> = sources.iter().map(Segment::slot_count).collect();
-            match relisted {
-                None => write_merged(&layouts, &slots, order, &index)?,
-                Some((retrain, lists)) => write_relisted(
-                    &layouts,
-                    &slots,
-                    order,
-                    &retrain.centroids,
-                    |new, own| {
-                        let (seg, slot) = order[new];
-                        retrain.list(&lists[seg as usize], slot, own)
-                    },
-                    &index,
-                )?,
-            };
+            write_merged(&layouts, &slots, order, &index)?;
             if !bind {
                 return Ok(None);
             }
@@ -895,7 +773,7 @@ impl Carried {
 const PENDING: &str = "ivf.pending";
 
 /// `path`.next.
-fn next_of(path: &Path) -> std::path::PathBuf {
+pub(super) fn next_of(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".next");
     name.into()
@@ -944,8 +822,9 @@ pub(super) fn finish_placements(dir: &Path) {
             strays.push(path);
         }
     }
-    // With every marker done, a `.next` left is a placement cut off before its marker.
-    if !unfinished {
+    // With every marker done, a `.next` left is a placement cut off before its marker — or
+    // a retrain's, which its journal settles.
+    if !unfinished && !super::retrain::journal_path(dir).exists() {
         for path in strays {
             if path.exists() {
                 let _ = retry::remove_file(&path);
@@ -1046,7 +925,7 @@ fn carry_ivf(
         }
         let staging = dir.join(STAGING_DIR);
         let (index, _) = carried
-            .write_index(&staging, sources, order, false, None, cancel)
+            .write_index(&staging, sources, order, false, cancel)
             .map_err(|error| error.to_string())?;
         carried
             .place(dir, &index, target)
@@ -1068,7 +947,10 @@ fn carry_ivf(
 }
 
 /// SHA-256 of the file at `path`, read in 1 MiB blocks, cancellable between them.
-fn sha256_file(path: &Path, cancel: &CancellationToken) -> Result<[u8; 32], SemanticSearchError> {
+pub(super) fn sha256_file(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<[u8; 32], SemanticSearchError> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut file = fs::File::open(path).map_err(io_error(format!("reading {}", path.display())))?;

@@ -381,7 +381,9 @@ drifts. After each delta, run `tools/ivf/retrain_ivf.py check` on the set's inde
 asks for a retrain, `retrain_ivf.py release --segments <base> <deltas…> --index <current
 quantizer> --warehouse <dir>` trains new centroids, keeps the SQ8 ranges, and writes the
 retrain release (`docs/ARTIFACT_CONTRACT.md` §3.9) and `<id>.quantizer.ivf.faiss` — the
-`--base-index` of every delta built after it. Devices install it with `install_ivf_retrain`.
+`--base-index` of every delta built after it. Devices install it with `install_ivf_retrain`,
+which relists each segment's index on its own in bounded memory — no compaction — and
+publishes the new indexes with a new generation in one flip.
 
 A removed book's records go when their keys go. A record of a removed book whose key
 lives on in another book stays in the device's set, and a resolver drops it as stale. A

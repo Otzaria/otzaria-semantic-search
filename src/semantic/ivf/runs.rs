@@ -45,13 +45,14 @@
 //! one outside its list is skipped ([`Run::inside`]), a slot naming no list is not found —
 //! and a damaged table gives wrong results, never a panic.
 
+use super::fileio::Scratch;
 use crate::errors::VectorStoreError;
 use crate::semantic::ivf::layout::IvfLayout;
 use crate::semantic::oxv::reader::Segment;
 use memmap2::Mmap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const MAGIC: [u8; 8] = *b"OXVRUNS1";
@@ -86,7 +87,8 @@ impl Run {
 enum Store {
     Owned {
         runs: Box<[Run]>,
-        slot_lists: Box<[u16]>,
+        /// A little-endian `u16` a slot.
+        slot_lists: Scratch,
     },
     /// The file, its runs from byte `at` and its slots' lists after them.
     Mapped {
@@ -153,7 +155,10 @@ impl Runs {
     pub fn slot_list(&self, slot: u32) -> usize {
         assert!(slot < self.slot_count, "slot {slot} of {}", self.slot_count);
         match &self.store {
-            Store::Owned { slot_lists, .. } => usize::from(slot_lists[slot as usize]),
+            Store::Owned { slot_lists, .. } => {
+                let at = slot as usize * 2;
+                usize::from(u16::from_le_bytes([slot_lists[at], slot_lists[at + 1]]))
+            }
             Store::Mapped { map, lists_at, .. } => {
                 let at = lists_at + slot as usize * 2;
                 usize::from(u16::from_le_bytes([map[at], map[at + 1]]))
@@ -199,32 +204,42 @@ impl Runs {
 
     /// The file's bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let runs = self.all();
         let mut out = Vec::with_capacity(self.file_len() as usize);
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.book_count() as u32).to_le_bytes());
-        out.extend_from_slice(&(runs.len() as u64).to_le_bytes());
-        out.extend_from_slice(&self.segment_id);
-        out.extend_from_slice(&self.nlist.to_le_bytes());
-        out.extend_from_slice(&self.segment_crc.to_le_bytes());
-        out.extend_from_slice(&self.index_crc.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&u64::from(self.slot_count).to_le_bytes());
+        self.write_to(&mut out).expect("a vector takes every write");
+        out
+    }
+
+    /// The file's bytes, into `out`, with no copy of the table.
+    fn write_to(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        let mut crc = crc32fast::Hasher::new();
+        let mut put = |bytes: &[u8]| {
+            crc.update(bytes);
+            out.write_all(bytes)
+        };
+        let runs = self.all();
+        put(&MAGIC)?;
+        put(&VERSION.to_le_bytes())?;
+        put(&(self.book_count() as u32).to_le_bytes())?;
+        put(&(runs.len() as u64).to_le_bytes())?;
+        put(&self.segment_id)?;
+        put(&self.nlist.to_le_bytes())?;
+        put(&self.segment_crc.to_le_bytes())?;
+        put(&self.index_crc.to_le_bytes())?;
+        put(&0u32.to_le_bytes())?;
+        put(&u64::from(self.slot_count).to_le_bytes())?;
         for start in self.book_start.iter() {
-            out.extend_from_slice(&start.to_le_bytes());
+            put(&start.to_le_bytes())?;
         }
         for run in runs {
-            out.extend_from_slice(&run.list.to_le_bytes());
-            out.extend_from_slice(&run.offset.to_le_bytes());
-            out.extend_from_slice(&run.count.to_le_bytes());
+            put(&run.list.to_le_bytes())?;
+            put(&run.offset.to_le_bytes())?;
+            put(&run.count.to_le_bytes())?;
         }
         for slot in 0..self.slot_count {
-            out.extend_from_slice(&(self.slot_list(slot) as u16).to_le_bytes());
+            put(&(self.slot_list(slot) as u16).to_le_bytes())?;
         }
-        let crc = crc32fast::hash(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out
+        let crc = crc.finalize();
+        out.write_all(&crc.to_le_bytes())
     }
 
     /// Write the table to `path`, replacing what is there.
@@ -233,9 +248,52 @@ impl Runs {
     ///
     /// [`VectorStoreError::CommitFailed`] when the file cannot be written.
     pub fn write(&self, path: &Path) -> Result<(), VectorStoreError> {
-        std::fs::write(path, self.to_bytes()).map_err(|error| VectorStoreError::CommitFailed {
+        let failed = |error: std::io::Error| VectorStoreError::CommitFailed {
             reason: format!("{}: {error}", path.display()),
-        })
+        };
+        let mut out =
+            std::io::BufWriter::with_capacity(1 << 20, File::create(path).map_err(failed)?);
+        self.write_to(&mut out).map_err(failed)?;
+        std::io::Write::flush(&mut out).map_err(failed)
+    }
+
+    /// Check the CRC of the table written at `path`, reading it in blocks, not mapped: for a
+    /// table [`Self::verify`]'d before it was written.
+    ///
+    /// # Errors
+    ///
+    /// [`VectorStoreError::Corrupted`] when it does not match, and
+    /// [`VectorStoreError::OpenFailed`] when the file cannot be read.
+    pub fn check_written(path: &Path) -> Result<(), VectorStoreError> {
+        use std::io::Read;
+        let failed = |error: std::io::Error| VectorStoreError::OpenFailed {
+            reason: format!("runs table {}: {error}", path.display()),
+        };
+        let mut file = File::open(path).map_err(failed)?;
+        let len = file.metadata().map_err(failed)?.len();
+        if len < 4 {
+            return Err(VectorStoreError::Corrupted {
+                reason: format!("runs table {}: not a runs table", path.display()),
+            });
+        }
+        let mut hasher = crc32fast::Hasher::new();
+        let mut buffer = vec![0u8; 1 << 20];
+        let mut left = len - 4;
+        while left > 0 {
+            let take = left.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..take]).map_err(failed)?;
+            hasher.update(&buffer[..take]);
+            left -= take as u64;
+        }
+        let mut crc = [0u8; 4];
+        file.read_exact(&mut crc).map_err(failed)?;
+        super::fileio::drop_cached(&file, 0, 0);
+        if u32::from_le_bytes(crc) != hasher.finalize() {
+            return Err(VectorStoreError::Corrupted {
+                reason: format!("runs table {}: its CRC does not match", path.display()),
+            });
+        }
+        Ok(())
     }
 
     /// Map the table at `path` and check its header against the index and segment it
@@ -485,19 +543,53 @@ fn slot_shares(slot_count: u32) -> Vec<std::ops::Range<u32>> {
         .collect()
 }
 
-/// Each slot's place in the index, `list << 32 | offset`, from the index's ids, on every
-/// core. Refuses ids that are not each of the segment's slots exactly once, ascending in
-/// every list.
-pub(crate) fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<AtomicU64>, String> {
+/// Each slot's list and offset in it, in scratch areas the OS takes back when dropped.
+pub(crate) struct Places {
+    /// A `u16` a slot.
+    lists: Scratch,
+    /// A `u32` a slot: its offset + 1, 0 until placed.
+    offsets: Scratch,
+}
+
+impl Places {
+    fn new(slots: u32) -> std::io::Result<Self> {
+        Ok(Self {
+            lists: Scratch::new(slots as usize * 2)?,
+            offsets: Scratch::new(slots as usize * 4)?,
+        })
+    }
+
+    fn lists(&self) -> &[AtomicU16] {
+        // SAFETY: a page-aligned map of 2 bytes a slot; any bits are a value.
+        unsafe { std::slice::from_raw_parts(self.lists.as_ptr().cast(), self.lists.len() / 2) }
+    }
+
+    fn offsets(&self) -> &[AtomicU32] {
+        // SAFETY: as for `lists`, 4 bytes a slot.
+        unsafe { std::slice::from_raw_parts(self.offsets.as_ptr().cast(), self.offsets.len() / 4) }
+    }
+
+    /// `list << 32 | offset`.
+    fn of(&self, slot: u32) -> u64 {
+        let list = self.lists()[slot as usize].load(Ordering::Relaxed);
+        let offset = self.offsets()[slot as usize].load(Ordering::Relaxed) - 1;
+        u64::from(list) << 32 | u64::from(offset)
+    }
+}
+
+/// Each slot's place in the index, from the index's ids, read from its file on every core.
+/// Refuses ids that are not each of the segment's slots exactly once, ascending in every
+/// list.
+pub(crate) fn places(layout: &IvfLayout, slot_count: u32) -> Result<Places, String> {
     if layout.ntotal() != u64::from(slot_count) {
         return Err(format!(
             "the index holds {} vectors and the segment {slot_count} slots",
             layout.ntotal()
         ));
     }
-    if let Some(list) = (0..layout.nlist()).find(|&list| layout.list_len(list) > u32::MAX as usize)
+    if let Some(list) = (0..layout.nlist()).find(|&list| layout.list_len(list) >= u32::MAX as usize)
     {
-        return Err(format!("list {list} holds more than 2³² vectors"));
+        return Err(format!("list {list} holds 2³² vectors or more"));
     }
     if layout.nlist() > MAX_NLIST {
         return Err(format!(
@@ -505,45 +597,69 @@ pub(crate) fn positions(layout: &IvfLayout, slot_count: u32) -> Result<Vec<Atomi
             layout.nlist()
         ));
     }
-    let positions: Vec<AtomicU64> = (0..slot_count).map(|_| AtomicU64::new(u64::MAX)).collect();
+    let file = File::open(layout.path()).map_err(|error| error.to_string())?;
+    let places = Places::new(slot_count).map_err(|error| error.to_string())?;
+    let (lists, offsets) = (places.lists(), places.offsets());
     let next = AtomicUsize::new(0);
     let fault: Mutex<Option<String>> = Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..threads() {
-            scope.spawn(|| loop {
-                let list = next.fetch_add(1, Ordering::Relaxed);
-                if list >= layout.nlist() || fault.lock().expect("unpoisoned").is_some() {
-                    return;
-                }
-                let mut previous = -1i64;
-                for (offset, id) in layout.ids(list).iter().enumerate() {
-                    let wrong = if !(0..i64::from(slot_count)).contains(&id) {
-                        Some(format!(
-                            "list {list} holds id {id}, not a slot of the segment"
-                        ))
-                    } else if id <= previous {
-                        Some(format!(
-                            "list {list}'s ids do not ascend: {id} follows {previous}; the \
-                             index was not built by adding the slots in order"
-                        ))
-                    } else {
-                        previous = id;
-                        let place = (list as u64) << 32 | offset as u64;
-                        let before = positions[id as usize].swap(place, Ordering::Relaxed);
-                        (before != u64::MAX).then(|| format!("slot {id} is in the index twice"))
-                    };
-                    if let Some(reason) = wrong {
-                        fault.lock().expect("unpoisoned").get_or_insert(reason);
+            scope.spawn(|| {
+                let mut bytes = Vec::new();
+                loop {
+                    let list = next.fetch_add(1, Ordering::Relaxed);
+                    if list >= layout.nlist() || fault.lock().expect("unpoisoned").is_some() {
                         return;
+                    }
+                    let range = layout.ids_range(list);
+                    bytes.resize(range.len(), 0);
+                    if let Err(error) =
+                        super::fileio::read_exact_at(&file, &mut bytes, range.start as u64)
+                    {
+                        fault
+                            .lock()
+                            .expect("unpoisoned")
+                            .get_or_insert(error.to_string());
+                        return;
+                    }
+                    let mut previous = -1i64;
+                    for (offset, id) in bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|b| i64::from_le_bytes(*b))
+                        .enumerate()
+                    {
+                        let wrong = if !(0..i64::from(slot_count)).contains(&id) {
+                            Some(format!(
+                                "list {list} holds id {id}, not a slot of the segment"
+                            ))
+                        } else if id <= previous {
+                            Some(format!(
+                                "list {list}'s ids do not ascend: {id} follows {previous}; the \
+                                 index was not built by adding the slots in order"
+                            ))
+                        } else {
+                            previous = id;
+                            lists[id as usize].store(list as u16, Ordering::Relaxed);
+                            let before =
+                                offsets[id as usize].swap(offset as u32 + 1, Ordering::Relaxed);
+                            (before != 0).then(|| format!("slot {id} is in the index twice"))
+                        };
+                        if let Some(reason) = wrong {
+                            fault.lock().expect("unpoisoned").get_or_insert(reason);
+                            return;
+                        }
                     }
                 }
             });
         }
     });
+    super::fileio::drop_cached(&file, 0, 0);
     // `ntotal` ids, each a distinct slot below `slot_count == ntotal`: every slot is placed.
     match fault.into_inner().expect("unpoisoned") {
         Some(reason) => Err(reason),
-        None => Ok(positions),
+        None => Ok(places),
     }
 }
 
@@ -568,8 +684,8 @@ fn book_runs(mut places: Vec<u64>) -> Vec<Run> {
 
 /// Build `segment`'s runs table against `layout`, whose ids must be its slots.
 ///
-/// Inverts the lists once — each slot's `(list, offset)` — then gathers every book's
-/// places, both passes on every core.
+/// Inverts the lists once — each slot's `(list, offset)`, from the index's ids read from its
+/// file, not mapped — then gathers every book's places, both passes on every core.
 ///
 /// # Errors
 ///
@@ -577,8 +693,8 @@ fn book_runs(mut places: Vec<u64>) -> Vec<Run> {
 /// exactly once and ascending in every list, a list is too long for a run's `u32` offset,
 /// or there are more than [`MAX_NLIST`] lists.
 pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorStoreError> {
-    let positions =
-        positions(layout, segment.slot_count()).map_err(|reason| VectorStoreError::Corrupted {
+    let places =
+        places(layout, segment.slot_count()).map_err(|reason| VectorStoreError::Corrupted {
             reason: format!(
                 "IVF index {} does not match segment {}: {reason}",
                 layout.path().display(),
@@ -602,8 +718,7 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
                         for (index, book) in
                             books.iter().enumerate().take(first + BATCH).skip(first)
                         {
-                            let place =
-                                |slot: u32| positions[slot as usize].load(Ordering::Relaxed);
+                            let place = |slot: u32| places.of(slot);
                             let places: Vec<u64> = book
                                 .slots
                                 .clone()
@@ -628,17 +743,8 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
     for (index, runs) in done.into_iter().flatten() {
         per_book[index] = runs;
     }
-    let mut slot_lists = vec![0u16; positions.len()];
-    std::thread::scope(|scope| {
-        let per = positions.len().div_ceil(threads()).max(1);
-        for (lists, places) in slot_lists.chunks_mut(per).zip(positions.chunks(per)) {
-            scope.spawn(move || {
-                for (list, place) in lists.iter_mut().zip(places) {
-                    *list = (place.load(Ordering::Relaxed) >> 32) as u16;
-                }
-            });
-        }
-    });
+    let Places { lists, offsets } = places;
+    drop(offsets);
     let mut book_start = Vec::with_capacity(books.len() + 1);
     let mut runs = Vec::with_capacity(per_book.iter().map(Vec::len).sum());
     book_start.push(0u64);
@@ -655,7 +761,7 @@ pub fn build_runs(layout: &IvfLayout, segment: &Segment) -> Result<Runs, VectorS
         book_start: book_start.into(),
         store: Store::Owned {
             runs: runs.into(),
-            slot_lists: slot_lists.into(),
+            slot_lists: lists,
         },
     })
 }

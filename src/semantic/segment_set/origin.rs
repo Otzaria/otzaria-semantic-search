@@ -67,6 +67,14 @@ impl Origin {
         }
     }
 
+    /// The same slots' origin for segment `segment_id`: one written again under another id.
+    pub fn renamed(&self, segment_id: [u8; 16]) -> Self {
+        Self {
+            segment_id,
+            ..self.clone()
+        }
+    }
+
     /// Slot `slot`'s source and slot there.
     pub fn lookup(&self, slot: u32) -> Option<(u32, u32)> {
         let at = self

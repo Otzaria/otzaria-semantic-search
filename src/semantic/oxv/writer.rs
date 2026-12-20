@@ -1289,6 +1289,100 @@ pub fn strip_vectors(
     })
 }
 
+/// Write vectorless `source` again at `path`, which must not exist, naming another index:
+/// every byte as it is but its IVF_BINDING, which becomes `binding` (its source segment kept),
+/// and its id, the one [`vectorless_segment_id`] gives — the segment a strip with that index
+/// writes. Read and written by positioned I/O in 1 MiB blocks, never mapped; the block CRCs
+/// are carried, so damage in a block stays where a scrub finds it. A file it fails to finish
+/// is removed.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidInput`] for a source with vectors; any I/O error.
+pub fn rebind_vectorless(
+    source: &super::reader::Segment,
+    mut binding: super::format::IvfBinding,
+    path: &Path,
+) -> io::Result<WrittenSegment> {
+    use crate::semantic::ivf::fileio::{read_exact_at, write_all_at, Pacer};
+    let Some(old) = source.ivf_binding() else {
+        return Err(invalid(format!(
+            "{} keeps its vectors",
+            source.path().display()
+        )));
+    };
+    binding.source_segment_id = old.source_segment_id;
+    let bytes = binding.encode();
+    let header = source.header();
+    let mut sections = header.sections.clone();
+    let entry = sections
+        .iter_mut()
+        .find(|entry| entry.kind == SectionKind::IvfBinding.code())
+        .ok_or_else(|| invalid("the source has no IVF_BINDING"))?;
+    entry.crc32 = crc32fast::hash(&bytes);
+    let binding_at = entry.offset;
+    let out_header = Header {
+        segment_id: vectorless_segment_id(&binding.source_segment_id, &binding.index_sha256),
+        sections,
+        ..header.clone()
+    };
+    let input = File::open(source.path())?;
+    let file = OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .open(path)?;
+    let written = (|| {
+        let pacer = Pacer::new(&file);
+        let mut hasher = Sha256::new();
+        let encoded = out_header.encode();
+        let size = source.size();
+        let mut at = encoded.len() as u64;
+        write_all_at(&file, &encoded, 0)?;
+        hasher.update(&encoded);
+        let mut buffer = vec![0u8; 1 << 20];
+        while at < size {
+            let len = ((size - at) as usize).min(buffer.len());
+            let block = &mut buffer[..len];
+            read_exact_at(&input, block, at)?;
+            if (at..at + len as u64).contains(&binding_at) {
+                let from = (binding_at - at) as usize;
+                let to = (from + bytes.len()).min(len);
+                block[from..to].copy_from_slice(&bytes[..to - from]);
+            } else if (binding_at..binding_at + bytes.len() as u64).contains(&at) {
+                let from = (at - binding_at) as usize;
+                let to = (bytes.len() - from).min(len);
+                block[..to].copy_from_slice(&bytes[from..from + to]);
+            }
+            write_all_at(&file, block, at)?;
+            hasher.update(&*block);
+            pacer.wrote(len as u64)?;
+            at += len as u64;
+        }
+        pacer.finish()?;
+        crate::semantic::ivf::fileio::drop_cached(&input, 0, 0);
+        Ok::<_, io::Error>((size, hasher.finalize().into()))
+    })();
+    let (size, sha256) = written.inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })?;
+    Ok(WrittenSegment {
+        path: path.to_path_buf(),
+        size,
+        sha256,
+        segment_id: out_header.segment_id,
+        spec: SegmentSpec {
+            kind: source.kind(),
+            identity_digest: source.identity_digest(),
+            from_library_version: source.from_library_version(),
+            to_library_version: source.to_library_version(),
+            library_release_tag: source.library_release_tag().to_string(),
+        },
+        counts: source.counts(),
+        clipped_components: 0,
+    })
+}
+
 /// A buffered writer that knows where it is, so padding to a section's offset is
 /// arithmetic rather than a seek.
 struct Positioned {

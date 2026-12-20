@@ -280,12 +280,15 @@ pub(crate) enum Step {
     /// The IVF files are beside the placed segment; no provenance or generation yet.
     IvfPlaced,
     /// A compaction's carried index and runs are beside its segment as `.next`, and the
-    /// marker naming them is written; none is renamed into place yet.
+    /// marker naming them is written — or a retrain's journal; none is renamed into place yet.
     IvfMarked,
     Moved,
     GenerationWritten,
     PreviousWritten,
     CurrentFlipped,
+    /// A retrain's new indexes are renamed into place beside the segments it kept; its
+    /// journal is not removed yet.
+    RetrainPlaced,
     /// [`retire_previous`](super::retire_previous): `PREVIOUS` removed, nothing collected.
     PreviousRetired,
 }

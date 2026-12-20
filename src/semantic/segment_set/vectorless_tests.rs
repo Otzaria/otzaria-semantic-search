@@ -1195,9 +1195,10 @@ fn downloads_in_incoming_are_taken_with_the_segment_and_given_back_when_the_inst
 }
 
 /// A retrain of a set whose base is vectorless — its vectors are its index's codes — moves
-/// those codes into the release's lists as it moves the full set's: the vectorless
-/// compacted segment names the relisted index, which is the full set's byte for byte, and
-/// both answer alike.
+/// those codes into the release's lists as it moves the full set's: the base is written
+/// again naming the relisted index, which is the full set's byte for byte, and is the very
+/// segment a strip of the full base with that index makes; both sets answer alike, compact
+/// alike after it, and a crash at any step leaves the old generation or the new.
 #[test]
 fn a_vectorless_set_takes_a_retrain_as_the_full_one_does() {
     use super::retrain::testing::release;
@@ -1252,18 +1253,71 @@ fn a_vectorless_set_takes_a_retrain_as_the_full_one_does() {
     drop(pair.full);
     drop(pair.vectorless);
     let cancel = CancellationToken::new();
+    let old_base = SegmentSet::open(&vectorless_dir)
+        .unwrap()
+        .document()
+        .segments[0]
+        .clone();
+    for step in [
+        install::Step::Staged,
+        install::Step::IvfMarked,
+        install::Step::GenerationWritten,
+        install::Step::CurrentFlipped,
+        install::Step::RetrainPlaced,
+    ] {
+        let copy = pair_work(&full_dir).join(format!("crash-{step:?}"));
+        copy_dir(&vectorless_dir, &copy);
+        install::CRASH_AT.with(|crash| crash.set(Some(step)));
+        let crashed = install_ivf_retrain(&copy, &releases[1].files(), None, &cancel);
+        install::CRASH_AT.with(|crash| crash.set(None));
+        assert!(crashed.is_err(), "{step:?}");
+        let set = SegmentSet::open(&copy).unwrap();
+        assert_eq!(set.ivf_segments(), 2, "{step:?}");
+        let moved = set.document().segments[0].id != old_base.id;
+        let flipped = matches!(
+            step,
+            install::Step::CurrentFlipped | install::Step::RetrainPlaced
+        );
+        assert_eq!(moved, flipped, "{step:?}");
+        for segment in set.segments() {
+            let layout = IvfLayout::open(&sidecar_paths(segment.path()).0).unwrap();
+            assert_eq!(
+                layout.all_centroid_bytes() == &centroids[..],
+                flipped,
+                "{step:?}"
+            );
+        }
+        drop(set);
+        let again = install_ivf_retrain(&copy, &releases[1].files(), None, &cancel).unwrap();
+        assert_eq!(again.already_applied, flipped, "{step:?}");
+    }
     for (dir, release) in [&full_dir, &vectorless_dir].into_iter().zip(&releases) {
-        let report = install_ivf_retrain(dir, &release.files(), None, None, &cancel).unwrap();
+        let report = install_ivf_retrain(dir, &release.files(), None, &cancel).unwrap();
         assert!(!report.already_applied);
     }
     let full = SegmentSet::open(&full_dir).unwrap();
     let vectorless = SegmentSet::open(&vectorless_dir).unwrap();
     assert!(!vectorless.segments()[0].has_vectors());
-    assert_eq!((full.ivf_segments(), vectorless.ivf_segments()), (1, 1));
-    let index = |set: &SegmentSet| fs::read(sidecar_paths(set.segments()[0].path()).0).unwrap();
-    assert_eq!(index(&full), index(&vectorless));
-    let layout = IvfLayout::open(&sidecar_paths(full.segments()[0].path()).0).unwrap();
-    assert_eq!(layout.all_centroid_bytes(), &centroids[..]);
+    assert_eq!((full.ivf_segments(), vectorless.ivf_segments()), (2, 2));
+    for at in 0..2 {
+        let index =
+            |set: &SegmentSet| fs::read(sidecar_paths(set.segments()[at].path()).0).unwrap();
+        assert_eq!(index(&full), index(&vectorless));
+        let layout = IvfLayout::open(&sidecar_paths(full.segments()[at].path()).0).unwrap();
+        assert_eq!(layout.all_centroid_bytes(), &centroids[..]);
+    }
+    // The rebound base is what a strip of the full base with the relisted index writes.
+    let strip = pair_work(&full_dir).join("strip");
+    fs::create_dir_all(&strip).unwrap();
+    let stripped = strip_beside(&full.segments()[0], &strip).unwrap();
+    let rebound = &vectorless.document().segments[0];
+    assert_ne!(rebound.id, old_base.id);
+    assert_eq!(rebound.id, hex(&stripped.segment.segment_id));
+    assert_eq!(rebound.sha256, hex(&stripped.segment.sha256));
+    assert_eq!(
+        (rebound.del.count, rebound.del.crc32),
+        (old_base.del.count, old_base.del.crc32)
+    );
     let mut random = Random(23);
     for _ in 0..3 {
         let query = random.unit(DIM);
@@ -1275,6 +1329,21 @@ fn a_vectorless_set_takes_a_retrain_as_the_full_one_does() {
             );
         }
     }
+    drop((full, vectorless));
+    // Both compact after it, their indexes carried over alike.
+    let policy = CompactionPolicy {
+        force: true,
+        ..CompactionPolicy::default()
+    };
+    for dir in [&full_dir, &vectorless_dir] {
+        assert!(compact(dir, &policy, None, &cancel).unwrap().compacted);
+    }
+    let index = |dir: &Path| {
+        let set = SegmentSet::open(dir).unwrap();
+        assert_eq!((set.segments().len(), set.ivf_segments()), (1, 1));
+        fs::read(sidecar_paths(set.segments()[0].path()).0).unwrap()
+    };
+    assert_eq!(index(&full_dir), index(&vectorless_dir));
 }
 
 /// The work directory a pair's set lies in.

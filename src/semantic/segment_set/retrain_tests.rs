@@ -1,15 +1,16 @@
 //! A retrain release installed into the base and delta of `ivf_tests`, indexed
-//! non-residually on one quantizer: the codes land in the lists a FAISS build on the new
-//! centroids makes, byte for byte; a compacted segment finds its lists through its origin;
-//! a release that does not apply changes nothing; and a crash at any step leaves a set
-//! that opens, searches through its indexes and answers as before.
+//! non-residually on one quantizer: each segment is kept, its codes in the lists a FAISS
+//! build of it on the new centroids makes, byte for byte, whatever the memory budget; a
+//! compacted segment finds its lists through its origin; a release that does not apply
+//! changes nothing; and a crash at any step leaves a set that opens, searches through its
+//! indexes, all on the old centroids or all on the new, and answers as before.
 
 use super::*;
 use crate::errors::{ArtifactError, SemanticSearchError};
 use crate::semantic::segment_set::install::{Step, CRASH_AT};
 use crate::semantic::segment_set::retrain::testing::{release, server_build, TestRelease};
 use crate::semantic::segment_set::{
-    install_ivf_retrain, RetrainFiles, RetrainReport, RetrainSegment,
+    install_ivf_retrain, install_ivf_retrain_within, RetrainFiles, RetrainReport, RetrainSegment,
 };
 
 /// Centroids of another training: `NLIST` lists over vectors the set does not hold.
@@ -67,7 +68,7 @@ fn release_for(work: &TempDir, dir: &Path, segments: &[(RetrainSegment, Vec<f32>
 }
 
 fn apply(dir: &Path, files: &RetrainFiles<'_>) -> Result<RetrainReport, SemanticSearchError> {
-    install_ivf_retrain(dir, files, None, None, &CancellationToken::new())
+    install_ivf_retrain(dir, files, None, &CancellationToken::new())
 }
 
 /// Every hit, key and exact score, of a few queries, unfiltered and filtered.
@@ -84,19 +85,37 @@ fn searches(dir: &Path) -> Vec<Vec<(ChunkKey, u32)>> {
         .collect()
 }
 
-/// The set's one segment's index is the server's build of its vectors on `quantizer`.
+/// Every segment's index is the server's build of its vectors on `quantizer`.
 fn assert_server_built(dir: &Path, release: &TestRelease, work: &TempDir) {
     let set = SegmentSet::open(dir).unwrap();
-    assert_eq!(set.segments().len(), 1);
-    assert_eq!(set.ivf_segments(), 1, "the relisted index is used");
-    let segment = &set.segments()[0];
-    let index = sidecar_paths(segment.path()).0;
-    let server = work.join("server-of-compacted.ivf.faiss");
-    server_build(&release.quantizer, &vectors(segment), &server);
     assert_eq!(
-        std::fs::read(&index).unwrap(),
-        std::fs::read(&server).unwrap()
+        set.ivf_segments(),
+        set.segments().len(),
+        "the relisted indexes are used"
     );
+    for (at, segment) in set.segments().iter().enumerate() {
+        let index = sidecar_paths(segment.path()).0;
+        let server = work.join(&format!("server-{at}.ivf.faiss"));
+        server_build(&release.quantizer, &vectors(segment), &server);
+        assert_eq!(
+            std::fs::read(&index).unwrap(),
+            std::fs::read(&server).unwrap()
+        );
+    }
+}
+
+/// Each segment's index centroids: one set, old or new, never a mix.
+fn centroids_of(dir: &Path) -> Vec<Vec<u8>> {
+    let set = SegmentSet::open(dir).unwrap();
+    set.segments()
+        .iter()
+        .map(|segment| {
+            IvfLayout::open(&sidecar_paths(segment.path()).0)
+                .unwrap()
+                .all_centroid_bytes()
+                .to_vec()
+        })
+        .collect()
 }
 
 #[test]
@@ -105,15 +124,65 @@ fn a_retrain_moves_every_code_into_the_lists_a_server_build_makes() {
     let dir = indexed(&work);
     let before = searches(&dir);
     let release = release_for(&work, &dir, &published(&dir));
-    let live = SegmentSet::open(&dir).unwrap().info().slots_live;
+    let info = SegmentSet::open(&dir).unwrap().info().clone();
+    let segments_before = state(&dir).1;
     let report = apply(&dir, &release.files()).unwrap();
     assert!(!report.already_applied);
-    assert_eq!((report.segments_before, report.slots), (2, live));
+    assert_eq!(
+        (report.segments_before, report.slots),
+        (2, info.slots_live + info.slots_dead)
+    );
+    assert_eq!(report.generation, info.generation + 1);
+    // The segments and their records are kept; only their indexes changed.
+    assert_eq!(SegmentSet::open(&dir).unwrap().segments().len(), 2);
+    assert_eq!(state(&dir).1, segments_before);
+    assert!(!dir.join("retrain.pending").exists());
     assert_server_built(&dir, &release, &work);
     // Every list is probed here, so the same codes answer: the same hits, the same scores.
     assert_eq!(searches(&dir), before);
     let mut set = SegmentSet::open(&dir).unwrap();
     check_set_after_compaction(&mut set);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_retrain_in_a_budget_of_a_few_records_writes_the_same_indexes() {
+    let work = TempDir::new("retrain_budget");
+    let dir = indexed(&work);
+    let segments = published(&dir);
+    let release = release_for(&work, &dir, &segments);
+    let small = work.join("small");
+    copy_dir(&dir, &small);
+    apply(&dir, &release.files()).unwrap();
+    install_ivf_retrain_within(
+        &small,
+        &release.files(),
+        None,
+        200,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let indexes = |dir: &Path| -> Vec<Vec<u8>> {
+        let set = SegmentSet::open(dir).unwrap();
+        set.segments()
+            .iter()
+            .map(|segment| std::fs::read(sidecar_paths(segment.path()).0).unwrap())
+            .collect()
+    };
+    assert_eq!(indexes(&small), indexes(&dir));
+    assert_server_built(&small, &release, &work);
 }
 
 /// The compacted set's searches still answer as its exact scan.
@@ -200,7 +269,6 @@ fn a_release_that_does_not_apply_changes_nothing() {
         &dir,
         &release.files(),
         Some(&"11".repeat(32)),
-        None,
         &CancellationToken::new(),
     );
     assert!(matches!(
@@ -242,8 +310,9 @@ fn a_set_of_residual_codes_is_refused() {
     assert_eq!(state(&dir), state_before);
 }
 
-/// A crash at `step`: the set opens, every index serves, the answers are the ones before;
-/// and the release then applies, or is found applied once the flip happened.
+/// A crash at `step`: the set opens, every index serves, all on the old centroids before the
+/// flip and all on the new after it, the answers are the ones before; and the release then
+/// applies, or is found applied once the flip happened.
 fn crash_at(step: Step, compacted_first: bool) {
     let work = TempDir::new(&format!("retrain_crash_{step:?}_{compacted_first}"));
     let dir = indexed(&work);
@@ -252,62 +321,59 @@ fn crash_at(step: Step, compacted_first: bool) {
         compact_now(&dir);
     }
     let before = searches(&dir);
-    let count = SegmentSet::open(&dir).unwrap().segments().len();
+    let old = centroids_of(&dir);
     let release = release_for(&work, &dir, &segments);
+    let new = std::fs::read(&release.centroids).unwrap();
     CRASH_AT.with(|crash| crash.set(Some(step)));
     let crashed = apply(&dir, &release.files());
     CRASH_AT.with(|crash| crash.set(None));
     assert!(crashed.is_err(), "{step:?}");
 
     let set = SegmentSet::open(&dir).unwrap();
-    let flipped = step == Step::CurrentFlipped;
-    assert_eq!(
-        set.segments().len(),
-        if flipped { 1 } else { count },
-        "{step:?}"
-    );
+    assert_eq!(set.segments().len(), old.len(), "{step:?}");
     assert_eq!(
         set.ivf_segments(),
         set.segments().len(),
         "{step:?}: every index serves"
     );
     drop(set);
+    assert!(!dir.join("retrain.pending").exists(), "{step:?}");
+    let flipped = matches!(step, Step::CurrentFlipped | Step::RetrainPlaced);
+    let now = centroids_of(&dir);
+    if flipped {
+        assert!(now.iter().all(|centroids| *centroids == new), "{step:?}");
+    } else {
+        assert_eq!(now, old, "{step:?}");
+    }
     assert_eq!(searches(&dir), before, "{step:?}");
 
     let report = apply(&dir, &release.files()).unwrap();
-    // A set compacted before holds the one segment the retrain rewrites to its own bytes:
-    // past the marker its new index is in place, and nothing is left to move.
-    let moved = flipped || (compacted_first && step != Step::Staged);
-    assert_eq!(report.already_applied, moved, "{step:?}");
+    assert_eq!(report.already_applied, flipped, "{step:?}");
     assert_server_built(&dir, &release, &work);
     assert_eq!(searches(&dir), before, "{step:?}");
 }
 
+const STEPS: [Step; 6] = [
+    Step::Staged,
+    Step::IvfMarked,
+    Step::GenerationWritten,
+    Step::PreviousWritten,
+    Step::CurrentFlipped,
+    Step::RetrainPlaced,
+];
+
 #[test]
 fn a_crash_at_any_step_of_a_retrain_leaves_a_set_that_serves() {
-    for step in [
-        Step::Staged,
-        Step::IvfMarked,
-        Step::IvfPlaced,
-        Step::GenerationWritten,
-        Step::PreviousWritten,
-        Step::CurrentFlipped,
-    ] {
+    for step in STEPS {
         crash_at(step, false);
     }
 }
 
 /// [`a_crash_at_any_step_of_a_retrain_leaves_a_set_that_serves`] for a set already compacted
-/// into one segment, which the retrain writes again to the same bytes: its index is
-/// replaced beside it, through the marker the next open finishes.
+/// into one segment, which finds its slots' lists through its origin.
 #[test]
-fn a_crash_while_a_kept_segment_s_index_is_replaced_is_finished_at_the_next_open() {
-    for step in [
-        Step::Staged,
-        Step::IvfMarked,
-        Step::IvfPlaced,
-        Step::CurrentFlipped,
-    ] {
+fn a_crash_while_a_compacted_segment_s_index_is_replaced_is_settled_at_the_next_open() {
+    for step in STEPS {
         crash_at(step, true);
     }
 }

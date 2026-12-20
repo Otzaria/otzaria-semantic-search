@@ -79,6 +79,12 @@ vectors, keeps the index's SQ8 ranges, assigns every slot of every segment as
 `--base-index` for the deltas after it. Non-residual SQ8 only. Moving each segment's codes
 by the release is byte-identical to `build_ivf.py --base-index <id>.quantizer.ivf.faiss`.
 
+A device (`install_ivf_retrain`) moves each segment's codes on its own, without compacting
+the set: an external distribution sort in the new index file itself, in a fixed memory
+budget (64 MB by default), with positioned reads and writes and nothing mapped. The whole
+install of the real library's release peaks at about 150 MB resident (requirement 9 of
+`docs/REQUIREMENTS.md`).
+
 ## Smaller codes (`--codes`)
 
 `--codes sq8` is the default and the only index a segment can leave its vectors to. For a

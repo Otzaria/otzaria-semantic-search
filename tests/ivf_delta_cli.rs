@@ -676,40 +676,43 @@ fn a_retrain_release_from_the_tools_moves_the_codes_as_a_server_build_places_the
             assignment: &at(&manifest.assignment.file),
         },
         None,
-        None,
         &CancellationToken::new(),
     )
     .unwrap();
     assert!(!report.already_applied);
 
+    // Each segment kept, its index the server's build of it on the new centroids.
     let mut set = SegmentSet::open(&set_dir).unwrap();
-    assert_eq!((set.segments().len(), set.ivf_segments()), (1, 1));
-    let compacted = set.segments()[0].path().to_path_buf();
+    assert_eq!((set.segments().len(), set.ivf_segments()), (2, 2));
     let quantizer = at(&format!("{}.quantizer.ivf.faiss", manifest.retrain_id));
     let server = work.0.join("server");
-    let output = Command::new(&python)
-        .arg("-I")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/ivf/build_ivf.py"))
-        .arg("--segment")
-        .arg(&compacted)
-        .arg("--warehouse")
-        .arg(warehouse)
-        .arg("--base-index")
-        .arg(&quantizer)
-        .arg("--out-dir")
-        .arg(&server)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stem = compacted.file_stem().unwrap().to_string_lossy().to_string();
-    assert_eq!(
-        std::fs::read(compacted.with_extension("ivf.faiss")).unwrap(),
-        std::fs::read(server.join(format!("{stem}.ivf.faiss"))).unwrap()
-    );
+    for segment in set.segments() {
+        let path = segment.path();
+        let output = Command::new(&python)
+            .arg("-I")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/ivf/build_ivf.py"))
+            .arg("--segment")
+            .arg(path)
+            .arg("--warehouse")
+            .arg(warehouse)
+            .arg("--base-index")
+            .arg(&quantizer)
+            .arg("--out-dir")
+            .arg(&server)
+            .arg("--force")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        assert_eq!(
+            std::fs::read(path.with_extension("ivf.faiss")).unwrap(),
+            std::fs::read(server.join(format!("{stem}.ivf.faiss"))).unwrap()
+        );
+    }
 
     let live = set.info().slots_live as usize;
     let cancel = CancellationToken::new();

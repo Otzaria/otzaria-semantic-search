@@ -53,8 +53,8 @@ builds. A design that misses one is not done, however well it does on the others
   merge by copying codes (compaction carries the indexes over).
 - When lists grow unbalanced, the server retrains the centroids with FAISS's k-means,
   keeps the SQ8 ranges, and ships the new centroids and each slot's list; devices move
-  their codes without re-encoding them (`tools/ivf/retrain_ivf.py`,
-  `install_ivf_retrain`).
+  their codes without re-encoding them, segment by segment, by an external sort in a fixed
+  memory budget (`tools/ivf/retrain_ivf.py`, `install_ivf_retrain`).
 
 Fuller documentation: [ARTIFACT_CONTRACT.md](ARTIFACT_CONTRACT.md),
 [VECTOR_BUILD.md](VECTOR_BUILD.md), [tools/ivf/README.md](../tools/ivf/README.md),

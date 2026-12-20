@@ -17,12 +17,15 @@
 //!   vectorless segment has in place of VECTORS.
 //! * [`strip`] makes a vectorless segment from a full one and its index.
 //! * [`prefetch`] asks the OS for the pages a search is about to read.
-//! * [`merge`] writes a compacted segment's index from its sources' on one quantizer.
+//! * [`merge`] writes a compacted segment's index from its sources' on one quantizer, and
+//!   a retrain's relisted one, in bounded memory. It and the runs table read an index by
+//!   positioned reads (`fileio`), never mapped.
 //! * `faiss` (feature `faiss-ivf`) is the linked library: open, search, filter; and
 //!   `SegmentIvf` puts them together for one segment. The rotation of an index built over
 //!   rotated vectors (`<id>.ivf.rot`) is applied to every query in one place,
 //!   [`IvfVectors::index_query`].
 
+pub(crate) mod fileio;
 pub mod layout;
 pub mod merge;
 pub mod prefetch;

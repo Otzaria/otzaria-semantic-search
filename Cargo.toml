@@ -155,6 +155,7 @@ optional = true
 version = "0.9"
 optional = true
 
-# `flock` for the vector set's locks: `std`'s file locks are unsupported on Android.
-[target.'cfg(target_os = "android")'.dependencies]
+# `flock` for the vector set's locks: `std`'s file locks are unsupported on Android; and
+# `posix_fadvise` there and on Linux, to drop the pages a retrain has written or read.
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 libc = "0.2"
