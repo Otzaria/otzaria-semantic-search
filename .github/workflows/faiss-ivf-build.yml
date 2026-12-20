@@ -21,6 +21,10 @@ on:
       pytest:
         type: boolean
         default: false
+      # The ignored end-to-end runs of tests/ivf_delta_cli.rs, through tools/ivf (needs pytest).
+      ivf-cli:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -95,3 +99,10 @@ jobs:
         run: |
           python -m pip install -r tools/ivf/requirements.txt
           python -I -m pytest -q tools/ivf
+
+      - name: Test the release tools end to end
+        if: inputs.pytest && inputs.ivf-cli
+        run: |
+          OTZARIA_IVF_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          export OTZARIA_IVF_PYTHON
+          cargo test --features faiss-ivf --target "$RUST_TARGET" --test ivf_delta_cli -- --ignored

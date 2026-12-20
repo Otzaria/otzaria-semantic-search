@@ -57,6 +57,28 @@ shipped search width. Clients read it with `IO_FLAG_MMAP_IFC`.
   `--base-index` takes its base's encoding (with `--no-residual` it is refused); the flag
   is recorded as `by_residual` in `.ivf.json`, and clients read it from the index itself.
 
+## Retraining the centroids (`retrain_ivf.py`)
+
+```sh
+python3 tools/ivf/retrain_ivf.py check <base>.ivf.faiss <delta>.ivf.faiss … [--queries q.f32]
+python3 tools/ivf/retrain_ivf.py release --segments <base>.oxv <delta>.oxv … \
+    --index <current quantizer>.ivf.faiss --warehouse <dir> --out-dir <dir> [--published …]
+```
+
+`check` sums the set's list sizes (a search probes each list in every index) and asks for
+a retrain when the largest list passes 6× the mean, FAISS's imbalance factor 1.22, or —
+given sample queries — the p95 of probed codes 1.35× the balanced `nprobe·N/nlist`. Fresh
+trainings of the real library sit at 3.7–3.9, 1.13–1.17 and 1.19; heavy growth or topic
+drift on fixed centroids reaches 11–12, 1.25–1.31 and 1.42–1.50.
+
+`release` trains new centroids with FAISS's IVF training of the coarse quantizer
+(`train_q1`, spherical k-means, seeded sample of at most 256 per list) on the set's live
+vectors, keeps the index's SQ8 ranges, assigns every slot of every segment as
+`add_with_ids` would, and writes `<id>.retrain.json`, `<id>.centroids.f32`,
+`<id>.assign.u16` (`docs/ARTIFACT_CONTRACT.md` §3.9) and `<id>.quantizer.ivf.faiss`, the
+`--base-index` for the deltas after it. Non-residual SQ8 only. Moving each segment's codes
+by the release is byte-identical to `build_ivf.py --base-index <id>.quantizer.ivf.faiss`.
+
 ## Smaller codes (`--codes`)
 
 `--codes sq8` is the default and the only index a segment can leave its vectors to. For a

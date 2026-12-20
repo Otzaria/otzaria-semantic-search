@@ -218,3 +218,18 @@ def test_a_residual_index_or_a_broken_chain_is_refused(tmp_path):
         release(tmp_path, wh, base, delta)
     with pytest.raises(ivf.BuildError, match="cannot start a set"):
         release(tmp_path, wh, delta, base)
+
+
+def test_a_vectorless_segment_published_in_a_full_one_s_place_is_named(tmp_path):
+    wh, base, delta, _ = indexed(tmp_path)
+    stripped = segment(tmp_path / "stripped.oxv", [helpers.sha(i, "r") for i in range(4500)], np.arange(3000),
+                       ivf.FLAG_BASE | ivf.FLAG_VECTORLESS, b"\x03" * 16)
+    manifest = retrain.release(retrain.parse([
+        "release", "--segments", str(base), str(delta), "--published", str(stripped), str(delta),
+        "--index", str(tmp_path / "base.ivf.faiss"), "--warehouse", str(wh), "--out-dir", str(tmp_path / "r")]))
+    assert manifest["segments"][0]["id"] == "03" * 16
+    assert manifest["segments"][0]["sha256"] == ivf.sha256_file(stripped)
+    with pytest.raises(ivf.BuildError, match="slots"):
+        retrain.release(retrain.parse([
+            "release", "--segments", str(base), str(delta), "--published", str(delta), str(delta),
+            "--index", str(tmp_path / "base.ivf.faiss"), "--warehouse", str(wh), "--out-dir", str(tmp_path / "x")]))

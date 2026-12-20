@@ -11,6 +11,10 @@
 //! ```text
 //! OTZARIA_IVF_PYTHON=…/bin/python cargo test --features faiss-ivf --test ivf_delta_cli -- --ignored
 //! ```
+//!
+//! The second test indexes the two non-residually, has `tools/ivf/retrain_ivf.py` train
+//! new centroids and write a retrain release, installs it, and finds the set's index to be
+//! the one `build_ivf.py` builds of its segment on the new centroids, byte for byte.
 
 #![cfg(feature = "faiss-ivf")]
 
@@ -22,8 +26,8 @@ use otzaria_semantic_search::semantic::chunker::ChunkerConfig;
 use otzaria_semantic_search::semantic::oxv::scan::ScanRequest;
 use otzaria_semantic_search::semantic::resolve::{BookSet, VectorHit};
 use otzaria_semantic_search::semantic::segment_set::{
-    install_ivf, install_package, InstallExpectation, InstallSource, IvfSource, ReleaseManifest,
-    SegmentSet,
+    install_ivf, install_ivf_retrain, install_package, InstallExpectation, InstallSource,
+    IvfSource, ReleaseManifest, RetrainFiles, RetrainManifest, SegmentSet,
 };
 use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage, TextIdentity};
 use sha2::{Digest, Sha256};
@@ -313,6 +317,17 @@ fn install(set: &Path, dir: &str) {
 /// from the warehouse — a delta on its base's quantizer — and `release-ivf` names the index
 /// in the release's manifest. The index's path.
 fn publish_ivf(python: &str, release: &str, warehouse: &str, base_index: Option<&Path>) -> PathBuf {
+    publish_ivf_with(python, release, warehouse, base_index, &[])
+}
+
+/// [`publish_ivf`], a base built with `extra` arguments.
+fn publish_ivf_with(
+    python: &str,
+    release: &str,
+    warehouse: &str,
+    base_index: Option<&Path>,
+    extra: &[&str],
+) -> PathBuf {
     let segment = Path::new(release).join(SEGMENT_FILE);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/ivf/build_ivf.py");
     let mut command = Command::new(python);
@@ -325,7 +340,7 @@ fn publish_ivf(python: &str, release: &str, warehouse: &str, base_index: Option<
         .arg(warehouse);
     match base_index {
         Some(base) => command.arg("--base-index").arg(base),
-        None => command.args(["--nlist", "16"]),
+        None => command.args(["--nlist", "16"]).args(extra),
     };
     let output = command.output().unwrap();
     assert!(
@@ -364,20 +379,9 @@ fn install_index(set: &Path, release: &str) {
     assert!(report.runs > 0);
 }
 
-/// A hit's segment, slot and records.
-type Placed = (u16, u32, Vec<(String, u32)>);
-
-fn texts(range: std::ops::Range<usize>) -> Vec<usize> {
-    range.collect()
-}
-
-#[test]
-#[ignore = "needs Python with faiss-cpu 1.16.1; set OTZARIA_IVF_PYTHON"]
-fn a_base_and_a_delta_indexed_by_the_release_tools_answer_as_the_scan() {
-    let Ok(python) = std::env::var("OTZARIA_IVF_PYTHON") else {
-        return;
-    };
-    let build = Build::new("ivf-delta-cli");
+/// v1, a base of three books under a fitted rotation, and v2, a delta: 50 lines of a gone,
+/// 200 new in a, a new book of 200 new lines and 50 of c's. Their release directories.
+fn base_and_delta(build: &Build) -> (String, String) {
     let (work, warehouse) = (&build.work, &build.warehouse);
     let (a, b, c) = (texts(0..700), texts(700..1_400), texts(1_400..2_000));
     let mut b_with_shared = b.clone();
@@ -460,6 +464,26 @@ fn a_base_and_a_delta_indexed_by_the_release_tools_answer_as_the_scan() {
         text.contains("400 slot(s), 0 extra(s), 50 foreign, 50 tombstone(s)"),
         "{text}"
     );
+
+    (base, delta)
+}
+
+/// A hit's segment, slot and records.
+type Placed = (u16, u32, Vec<(String, u32)>);
+
+fn texts(range: std::ops::Range<usize>) -> Vec<usize> {
+    range.collect()
+}
+
+#[test]
+#[ignore = "needs Python with faiss-cpu 1.16.1; set OTZARIA_IVF_PYTHON"]
+fn a_base_and_a_delta_indexed_by_the_release_tools_answer_as_the_scan() {
+    let Ok(python) = std::env::var("OTZARIA_IVF_PYTHON") else {
+        return;
+    };
+    let build = Build::new("ivf-delta-cli");
+    let (work, warehouse) = (&build.work, &build.warehouse);
+    let (base, delta) = base_and_delta(&build);
 
     let base_index = publish_ivf(&python, &base, warehouse, None);
     publish_ivf(&python, &delta, warehouse, Some(&base_index));
@@ -561,4 +585,147 @@ fn a_base_and_a_delta_indexed_by_the_release_tools_answer_as_the_scan() {
         }
     }
     assert!(shared * 10 >= total * 8, "{shared} of {total}");
+}
+
+fn python_tool(python: &str, tool: &str, args: &[&str]) -> String {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tools/ivf")
+        .join(tool);
+    let output = Command::new(python)
+        .arg("-I")
+        .arg(script)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{tool} {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+#[test]
+#[ignore = "needs Python with faiss-cpu 1.16.1; set OTZARIA_IVF_PYTHON"]
+fn a_retrain_release_from_the_tools_moves_the_codes_as_a_server_build_places_them() {
+    let Ok(python) = std::env::var("OTZARIA_IVF_PYTHON") else {
+        return;
+    };
+    let build = Build::new("ivf-retrain-cli");
+    let (work, warehouse) = (&build.work, &build.warehouse);
+    let (base, delta) = base_and_delta(&build);
+    let base_index = publish_ivf_with(&python, &base, warehouse, None, &["--no-residual"]);
+    let delta_index = publish_ivf(&python, &delta, warehouse, Some(&base_index));
+    let set_dir = work.0.join("vectors");
+    install(&set_dir, &base);
+    install(&set_dir, &delta);
+    install_index(&set_dir, &base);
+    install_index(&set_dir, &delta);
+
+    let rule: serde_json::Value = serde_json::from_str(&python_tool(
+        &python,
+        "retrain_ivf.py",
+        &[
+            "check",
+            &base_index.to_string_lossy(),
+            &delta_index.to_string_lossy(),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(rule["lists"]["ntotal"], 2_000 + 400);
+
+    let out = work.path("retrain");
+    let segment = |dir: &str| {
+        Path::new(dir)
+            .join(SEGMENT_FILE)
+            .to_string_lossy()
+            .to_string()
+    };
+    python_tool(
+        &python,
+        "retrain_ivf.py",
+        &[
+            "release",
+            "--segments",
+            &segment(&base),
+            &segment(&delta),
+            "--index",
+            &base_index.to_string_lossy(),
+            "--warehouse",
+            warehouse,
+            "--out-dir",
+            &out,
+            "--seed",
+            "7",
+        ],
+    );
+    let manifest_path = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with(".retrain.json"))
+        .unwrap();
+    let json = std::fs::read_to_string(&manifest_path).unwrap();
+    let manifest: RetrainManifest = serde_json::from_str(&json).unwrap();
+    assert_eq!((manifest.nlist, manifest.segments.len()), (16, 2));
+    let at = |name: &str| Path::new(&out).join(name);
+    let report = install_ivf_retrain(
+        &set_dir,
+        &RetrainFiles {
+            manifest_json: &json,
+            centroids: &at(&manifest.centroids.file),
+            assignment: &at(&manifest.assignment.file),
+        },
+        None,
+        None,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(!report.already_applied);
+
+    let mut set = SegmentSet::open(&set_dir).unwrap();
+    assert_eq!((set.segments().len(), set.ivf_segments()), (1, 1));
+    let compacted = set.segments()[0].path().to_path_buf();
+    let quantizer = at(&format!("{}.quantizer.ivf.faiss", manifest.retrain_id));
+    let server = work.0.join("server");
+    let output = Command::new(&python)
+        .arg("-I")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/ivf/build_ivf.py"))
+        .arg("--segment")
+        .arg(&compacted)
+        .arg("--warehouse")
+        .arg(warehouse)
+        .arg("--base-index")
+        .arg(&quantizer)
+        .arg("--out-dir")
+        .arg(&server)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stem = compacted.file_stem().unwrap().to_string_lossy().to_string();
+    assert_eq!(
+        std::fs::read(compacted.with_extension("ivf.faiss")).unwrap(),
+        std::fs::read(server.join(format!("{stem}.ivf.faiss"))).unwrap()
+    );
+
+    let live = set.info().slots_live as usize;
+    let cancel = CancellationToken::new();
+    for seed in 0..4u8 {
+        let query = unit_vector(&[seed + 1; 8]);
+        let request = ScanRequest {
+            top_k: live,
+            books: None,
+            threads: 2,
+            window_penalty: 0.04,
+        };
+        set.set_use_ivf(false);
+        let exact = set.scan(&query, &request, &cancel).unwrap();
+        set.set_use_ivf(true);
+        let via_ivf = set.scan(&query, &request, &cancel).unwrap();
+        let keys = |hits: &[VectorHit]| hits.iter().map(|h| h.key).collect::<BTreeSet<_>>();
+        assert_eq!(keys(&exact), keys(&via_ivf));
+    }
 }

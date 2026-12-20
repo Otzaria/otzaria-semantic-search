@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -183,6 +184,17 @@ def check_chain(segments) -> None:
             raise BuildError(f"{segment.path} is of another identity, width or codec epoch")
 
 
+def published_header(path: Path) -> tuple[str, int]:
+    """The id and slot count of a segment as published, vectorless or not."""
+    with path.open("rb") as source:
+        header = source.read(ivf.HEADER_LEN)
+    if len(header) < ivf.HEADER_LEN or header[:8] != ivf.MAGIC:
+        raise BuildError(f"{path}: not an OXV segment")
+    if struct.unpack_from("<I", header, ivf.HEADER_CRC_OFFSET)[0] != zlib.crc32(header[:ivf.HEADER_CRC_OFFSET]):
+        raise BuildError(f"{path}: its header CRC does not match")
+    return header[32:48].hex(), struct.unpack_from("<Q", header, 112)[0]
+
+
 def compressed_size(path: Path) -> tuple[str, int]:
     """What the file downloads as, compressed as releases are (zstd -19), or by xz without it."""
     if shutil.which("zstd"):
@@ -275,8 +287,16 @@ def release(args) -> dict:
 
     centroid_bytes = centroids.astype("<f4").tobytes()
     assign_bytes = every.astype("<u2").tobytes()
-    entries = [{"id": s.segment_id, "sha256": ivf.sha256_file(p), "size": p.stat().st_size,
-                "slots": s.slot_count} for s, p in zip(segments, args.segments)]
+    published = args.published or args.segments
+    if len(published) != len(segments):
+        raise BuildError(f"{len(published)} --published segment(s) for {len(segments)} --segments")
+    entries = []
+    for segment, path in zip(segments, published):
+        segment_id, slots = published_header(path)
+        if slots != segment.slot_count:
+            raise BuildError(f"{path} holds {slots} slots, and {segment.path} {segment.slot_count}")
+        entries.append({"id": segment_id, "sha256": ivf.sha256_file(path), "size": path.stat().st_size,
+                        "slots": segment.slot_count})
     digest = hashlib.sha256()
     for part in (centroid_bytes, assign_bytes, json.dumps(entries, sort_keys=True).encode()):
         digest.update(hashlib.sha256(part).digest())
@@ -357,6 +377,9 @@ def parse(argv=None):
     rel = commands.add_parser("release", help="train new centroids and write a retrain release")
     rel.add_argument("--segments", type=Path, nargs="+", required=True,
                      help="every segment published since the base, base first")
+    rel.add_argument("--published", type=Path, nargs="+",
+                     help="what devices installed in each segment's place, in the same order: the "
+                          "vectorless segment published for a stripped one (default: --segments)")
     rel.add_argument("--index", type=Path, required=True,
                      help="the index whose SQ ranges devices hold: the base's, or the last retrain's quantizer")
     source = rel.add_mutually_exclusive_group(required=True)

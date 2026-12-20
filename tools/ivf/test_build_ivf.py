@@ -127,13 +127,15 @@ def test_header_crc_and_block_crcs_are_checked(tmp_path):
     segment = ivf.Segment(path)
     assert segment.slot_count == 10 and segment.verify_crcs(2) == 2
     assert segment.segment_id == "11" * 16 and segment.kind == "base"
+    vectors_at = segment.sections[ivf.VECTORS].offset
+    del segment  # Windows writes no file that is mapped
     data = bytearray(path.read_bytes())
     data[100] ^= 1
     path.write_bytes(bytes(data))
     with pytest.raises(ivf.BuildError, match="header CRC"):
         ivf.Segment(path)
     data[100] ^= 1
-    data[segment.sections[ivf.VECTORS].offset + 5] ^= 1
+    data[vectors_at + 5] ^= 1
     path.write_bytes(bytes(data))
     with pytest.raises(ivf.BuildError, match="CRC"):
         ivf.Segment(path).verify_crcs(2)
