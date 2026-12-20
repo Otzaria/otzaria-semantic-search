@@ -63,6 +63,23 @@ and the tokenizer, and loads ONNX Runtime, a shared library, when a model loads.
 
 ---
 
+## Vector search on devices
+
+Binding requirements ([docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)): a simple, proven library
+(FAISS built-in features only); small incremental updates, never the whole index; no
+degradation over time; about today's SQ8 size at high precision (small clipping is fine);
+search unnoticeable on low-end devices (a cold first search may be a little slower);
+Windows, macOS, Linux, Android and iOS; updates in step with the library from
+`seforim.db` alone; no dependency on the lexical search.
+
+The approach: FAISS `IndexIVFScalarQuantizer`, 4096 lists, SQ8, `by_residual = False`,
+centroids and SQ8 ranges trained once on the server; every delta encoded on the base's
+quantizer and installed with its index atomically; devices merge by copying codes; when
+lists grow unbalanced the server retrains the centroids and ships only them and each
+slot's list, and devices move their codes without re-encoding them. See
+[tools/ivf/README.md](tools/ivf/README.md), [tools/faiss/README.md](tools/faiss/README.md)
+and [docs/ARTIFACT_CONTRACT.md](docs/ARTIFACT_CONTRACT.md) §3.7–3.9.
+
 ## 🏗️ Architecture Overview
 
 ```text

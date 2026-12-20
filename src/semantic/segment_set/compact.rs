@@ -905,7 +905,9 @@ fn finish_pending(marker: &Path) -> Result<(), String> {
     let segments = marker.parent().unwrap_or(Path::new("."));
     let names =
         fs::read_to_string(marker).map_err(|error| format!("{}: {error}", marker.display()))?;
-    for name in names.lines().filter(|name| !name.is_empty()) {
+    // Only names of files beside the marker.
+    let plain = |name: &&str| !name.is_empty() && !name.contains(['/', '\\']) && *name != "..";
+    for name in names.lines().filter(plain) {
         let to = segments.join(name);
         let from = next_of(&to);
         if from.exists() {
@@ -999,17 +1001,17 @@ fn origin_of(set: &SegmentSet, order: &[(u16, u32)], segment_id: [u8; 16]) -> Op
             }
         }
     }
-    let mut from = Vec::with_capacity(order.len());
-    for &(seg, slot) in order {
-        from.push(match &sources[seg as usize] {
-            Source::Published(at) => (*at, slot),
+    let from = order
+        .iter()
+        .map_while(|&(seg, slot)| match &sources[seg as usize] {
+            Source::Published(at) => Some((*at, slot)),
             Source::Compacted(origin, map) => {
                 let (source, at) = origin.lookup(slot)?;
-                (map[source as usize], at)
+                Some((map[source as usize], at))
             }
         });
-    }
-    Some(Origin::from_slots(segment_id, table, from))
+    let origin = Origin::from_slots(segment_id, table, from);
+    (origin.slots as usize == order.len()).then_some(origin)
 }
 
 /// The compacted segment's IVF index, carried over from its sources' when each has one,
