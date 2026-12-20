@@ -208,10 +208,11 @@ jobs:
       - name: Boot a simulator
         run: |
           udid=$(xcrun simctl list devices available -j | python3 -c "
-          import json, sys
+          import json, re, sys
           devices = json.load(sys.stdin)['devices']
-          ios = sorted((r, d) for r, ds in devices.items() if 'iOS' in r for d in ds if d['name'].startswith('iPhone'))
-          print(ios[-1][1]['udid'])")
+          version = lambda runtime: tuple(int(n) for n in re.findall(r'\d+', runtime))
+          ios = [(version(r), d['name'], d['udid']) for r, ds in devices.items() if 'iOS' in r for d in ds if d['name'].startswith('iPhone')]
+          print(max(ios)[2])")
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid"
           echo "SIM=$udid" >> "$GITHUB_ENV"
